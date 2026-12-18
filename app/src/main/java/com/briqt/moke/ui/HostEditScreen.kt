@@ -184,6 +184,7 @@ fun HostEditScreen(
                 OutlinedTextField(
                     value = host, onValueChange = { host = normalizeAddress(it) },
                     label = { Text(stringResource(R.string.field_host)) }, singleLine = true,
+                    placeholder = { Text("192.168.1.20") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                     modifier = Modifier.weight(2f),
                 )

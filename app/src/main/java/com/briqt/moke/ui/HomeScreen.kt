@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -62,6 +64,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
@@ -245,7 +248,7 @@ fun HomeScreen(
             }
         },
         floatingActionButton = {
-            if (tab == HomeTab.Connections && !credentialsUnreadable && query == null) {
+            if (tab == HomeTab.Connections && hosts.isNotEmpty() && !credentialsUnreadable && query == null) {
                 ExtendedFloatingActionButton(
                     onClick = onAddHost, icon = { Icon(Icons.Filled.Add, contentDescription = null) },
                     text = { Text(stringResource(R.string.add_host)) },
@@ -258,7 +261,7 @@ fun HomeScreen(
         // 每页内容自己吃 Scaffold 的 padding（原来就是这么写的），所以 pager 本身不加内边距。
         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
             when (tabs[page]) {
-                HomeTab.Connections -> ConnectionsContent(padding, hosts, credentialsUnreadable, hostGroupOrder, hostCollapsedGroups, onToggleHostGroupCollapse, onReorderHostGroups, onReorderHosts, onEditHost, onOpenHostFiles, onDuplicateHost, { pendingDeleteHost = it }, onConnectHost, recentWorkLabel, onContinueLastWork, onNewConnection, query.takeIf { tab == HomeTab.Connections }, { query = it })
+                HomeTab.Connections -> ConnectionsContent(padding, hosts, credentialsUnreadable, hostGroupOrder, hostCollapsedGroups, onToggleHostGroupCollapse, onReorderHostGroups, onReorderHosts, onEditHost, onOpenHostFiles, onDuplicateHost, { pendingDeleteHost = it }, onConnectHost, recentWorkLabel, onContinueLastWork, onNewConnection, onAddHost, query.takeIf { tab == HomeTab.Connections }, { query = it })
                 HomeTab.Sessions -> SessionsContent(padding, sessions, sessionGroupBy, sessionSortBy, onSessionGroupBy, onSessionSortBy, sessionGroupOrder, sessionCollapsedGroups, onToggleSessionGroupCollapse, onReorderSessionGroups, onOpenSession, closeRequest, onDuplicateSession, onReorderSessions, onCloseEndedSessions, query.takeIf { tab == HomeTab.Sessions }, { query = it })
                 HomeTab.Settings -> SettingsMenuContent(
                     padding, keyboardMode, updateInfo, onOpenAppearance, onOpenTerminalSettings, onOpenAbout,
@@ -324,6 +327,58 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
 // ---------- 连接 ----------
 
 @Composable
+private fun FirstConnection(padding: PaddingValues, onAdd: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var help by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().padding(padding).padding(horizontal = 28.dp), contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 360.dp).verticalScroll(rememberScrollState()).padding(vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Surface(color = colors.primaryContainer, shape = RoundedCornerShape(22.dp)) {
+                Icon(Icons.Filled.Terminal, null, tint = colors.onPrimaryContainer,
+                    modifier = Modifier.padding(17.dp).size(34.dp))
+            }
+            Text(stringResource(R.string.empty_hosts_title), fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 22.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Text(stringResource(R.string.empty_hosts_hint), style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp, bottom = 22.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Button(onClick = onAdd, contentPadding = PaddingValues(horizontal = 26.dp, vertical = 13.dp)) {
+                Icon(Icons.Filled.Add, null, Modifier.size(20.dp))
+                Text(stringResource(R.string.add_host), modifier = Modifier.padding(start = 7.dp))
+            }
+            TextButton(onClick = { help = true }, modifier = Modifier.padding(top = 5.dp)) {
+                Text(stringResource(R.string.ssh_first_help))
+            }
+        }
+    }
+    if (help) AlertDialog(
+        onDismissRequest = { help = false },
+        title = { Text(stringResource(R.string.ssh_first_title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                listOf(
+                    R.string.ssh_first_address to R.string.ssh_first_address_help,
+                    R.string.ssh_first_login to R.string.ssh_first_login_help,
+                    R.string.ssh_first_check to R.string.ssh_first_check_help,
+                ).forEach { (label, explanation) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(label), fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                        Text(stringResource(explanation), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { help = false; onAdd() }) { Text(stringResource(R.string.add_host)) }
+        },
+        dismissButton = {
+            TextButton(onClick = { help = false }) { Text(stringResource(R.string.action_close)) }
+        },
+    )
+}
+
+@Composable
 private fun ConnectionsContent(
     padding: PaddingValues,
     hosts: List<Host>,
@@ -339,7 +394,7 @@ private fun ConnectionsContent(
     onDelete: (Host) -> Unit,
     onConnect: (Host) -> Unit,
     recentWorkLabel: String?, onContinueLastWork: () -> Unit, onNewConnection: (Host) -> Unit,
-    query: String?, onQuery: (String) -> Unit,
+    onAddHost: () -> Unit, query: String?, onQuery: (String) -> Unit,
 ) {
     // 「读不出来」不能伪装成「一台都没有」——那会让用户以为数据没了，
     // 转头新建一条连接就把还在磁盘上的密文覆盖掉（写入已在 HostStore 侧挡住，这里负责说清楚）。
@@ -354,12 +409,7 @@ private fun ConnectionsContent(
         return
     }
     if (hosts.isEmpty()) {
-        EmptyState(
-            padding = padding,
-            icon = Icons.Filled.Dns,
-            title = stringResource(R.string.empty_hosts_title),
-            hint = stringResource(R.string.empty_hosts_hint),
-        )
+        FirstConnection(padding, onAddHost)
         return
     }
     fun keyOf(h: Host) = h.group.ifBlank { UNGROUPED_KEY }

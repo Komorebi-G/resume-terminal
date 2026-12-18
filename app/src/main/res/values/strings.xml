@@ -23,8 +23,8 @@
 
     <!-- 连接 / 主机列表 -->
     <string name="add_host">Add host</string>
-    <string name="empty_hosts_title">No hosts yet</string>
-    <string name="empty_hosts_hint">Tap + to add an SSH server</string>
+    <string name="empty_hosts_title">Connect your first host</string>
+    <string name="empty_hosts_hint">Access your computer or server over SSH. Have its address and login details ready.</string>
     <string name="sort_label">Sort</string>
     <string name="ungrouped">Ungrouped</string>
     <string name="drag_to_reorder">Drag to reorder</string>
@@ -356,7 +356,7 @@
     <string name="mosh_client_starting">[moke] mosh-server UDP port %1$d, starting mosh-client…</string>
     <string name="mosh_connect_failed">[mosh failed: %1$s]</string>
     <string name="hostkey_first_seen">First connection to %1$s; host fingerprint saved: %2$s</string>
-    <string name="hostkey_changed">⚠️ Host key changed!\n  saved:   %1$s\n  current: %2$s\nThis may be a man-in-the-middle attack; connection rejected. If you are sure the server rotated its key, open this connection’s edit page and tap “Clear saved host fingerprint”, then reconnect (deleting and re-adding the connection does not clear it).</string>
+    <string name="hostkey_changed">Host key changed. Connection refused.\nSaved  %1$s\nReceived  %2$s\nVerify the new key with the host administrator before clearing the old fingerprint in host settings.</string>
     <string name="hostkey_rejected">Host key for %1$s was not trusted; connection aborted.</string>
     <string name="hostkey_confirm_title">Trust this host?</string>
     <string name="hostkey_confirm_body">First connection to %1$s. Check this fingerprint with the host administrator or from a trusted terminal before accepting it.</string>
@@ -608,4 +608,12 @@ Its saved password / private key and host fingerprint are removed too. This can\
     <string name="zmx_host_status">Check host</string>
     <string name="fwd_edit_failed">Local port %1$d is unavailable. Your previous address is still active.</string>
     <string name="hostkey_check_command">Check this key type on the host</string>
+    <string name="ssh_first_help">New to SSH?</string>
+    <string name="ssh_first_title">Before you connect</string>
+    <string name="ssh_first_address">1. Find the host address</string>
+    <string name="ssh_first_address_help">Enable SSH on the computer or server. Use an IP address or hostname your phone can reach. The usual port is 22.</string>
+    <string name="ssh_first_login">2. Use your account on the host</string>
+    <string name="ssh_first_login_help">Enter the remote username and choose a password or private key. For WSL, use your Linux account.</string>
+    <string name="ssh_first_check">3. Verify the fingerprint</string>
+    <string name="ssh_first_check_help">Check the fingerprint with the administrator or from a trusted terminal. Plain SSH works immediately. Set up persistent terminals later to keep tasks running after you disconnect.</string>
 </resources>

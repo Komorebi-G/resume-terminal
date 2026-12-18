@@ -23,8 +23,8 @@
 
     <!-- 连接 / 主机列表 -->
     <string name="add_host">添加主机</string>
-    <string name="empty_hosts_title">还没有主机</string>
-    <string name="empty_hosts_hint">点右下角 + 添加一台 SSH 服务器</string>
+    <string name="empty_hosts_title">连接第一台主机</string>
+    <string name="empty_hosts_hint">通过 SSH 访问你的电脑或服务器。准备好主机地址和登录信息就能开始。</string>
     <string name="sort_label">排序</string>
     <string name="ungrouped">未分组</string>
     <string name="drag_to_reorder">拖动排序</string>
@@ -352,7 +352,7 @@
     <string name="mosh_client_starting">[moke] mosh-server UDP 端口 %1$d，启动 mosh-client…</string>
     <string name="mosh_connect_failed">[mosh 连接失败: %1$s]</string>
     <string name="hostkey_first_seen">首次连接 %1$s，已记录主机指纹 %2$s</string>
-    <string name="hostkey_changed">⚠️ 主机密钥已变更！\n  记录: %1$s\n  当前: %2$s\n可能存在中间人攻击，已拒绝连接。若确认服务器换过密钥，请到该连接的编辑页点「清除已保存的主机指纹」后重连（删除并重建连接不会清除指纹）。</string>
+    <string name="hostkey_changed">主机密钥已变更，已拒绝连接。\n记录的指纹  %1$s\n当前指纹  %2$s\n请先核实主机身份。确认密钥更换无误后，再到主机设置中清除旧指纹并重新连接。</string>
     <string name="hostkey_rejected">未信任 %1$s 的主机密钥，已中止连接。</string>
     <string name="hostkey_confirm_title">信任这台主机？</string>
     <string name="hostkey_confirm_body">首次连接 %1$s。请通过可信终端或主机管理员核对以下指纹，完全一致后再信任。</string>
@@ -604,4 +604,12 @@
     <string name="zmx_host_status">查看环境</string>
     <string name="fwd_edit_failed">指定的本机端口 %1$d 不可用，原地址仍可使用。</string>
     <string name="hostkey_check_command">在主机上核对该类型的公钥</string>
+    <string name="ssh_first_help">第一次使用 SSH？</string>
+    <string name="ssh_first_title">连接前的准备</string>
+    <string name="ssh_first_address">1. 确认主机地址</string>
+    <string name="ssh_first_address_help">对方需要开启 SSH 服务。填写手机能访问的 IP 或域名，端口通常是 22。</string>
+    <string name="ssh_first_login">2. 使用主机账户</string>
+    <string name="ssh_first_login_help">输入远端账户的用户名，再选择密码或私钥。连接 WSL 时使用 Linux 账户。</string>
+    <string name="ssh_first_check">3. 首次连接核对指纹</string>
+    <string name="ssh_first_check_help">请向管理员或通过可信终端核对主机指纹。登录后可先用普通 SSH，需要断线后保留任务时再配置持久终端。</string>
 </resources>
