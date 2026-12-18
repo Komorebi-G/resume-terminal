@@ -41,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -49,9 +50,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +67,30 @@ import com.briqt.moke.terminal.ZmxOccupancy
 import com.briqt.moke.terminal.ZmxPhase
 import com.briqt.moke.terminal.ZmxSession
 import com.briqt.moke.terminal.ZmxUiState
+import kotlinx.coroutines.launch
+
+/** A host check or a newly discovered service can resize a sheet during its opening
+ * animation. Re-target the new expanded position without interrupting dismissal. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TerminalBottomSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var previousHeight by remember { mutableStateOf(0) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheet,
+        modifier = Modifier.onSizeChanged { size ->
+            if (previousHeight != 0 && previousHeight != size.height && sheet.targetValue == SheetValue.Expanded) {
+                scope.launch {
+                    withFrameNanos { }
+                    if (sheet.targetValue == SheetValue.Expanded) sheet.expand()
+                }
+            }
+            previousHeight = size.height
+        },
+    ) { content() }
+}
 
 /** Phone-side tabs for real remote PTYs, including sessions created from the desktop. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -266,10 +294,7 @@ private fun TerminalSheet(
     val visible = sessions.filter { session ->
         terms.matchesFields(session.name, session.title, displayPath(session.cwd), currentTitle.takeIf { session.name == currentName })
     }.sortedWith(compareByDescending<ZmxSession> { it.name == currentName }.thenByDescending { it.created })
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
+    TerminalBottomSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.zmx_title), style = MaterialTheme.typography.titleMedium,

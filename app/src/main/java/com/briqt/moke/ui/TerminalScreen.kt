@@ -190,6 +190,7 @@ fun TerminalScreen(
     val zmxRunning by ts.remoteZmxRunning.collectAsState()
     val tmuxState by ts.tmuxState.collectAsState()
     val zmxState by ts.zmxState.collectAsState()
+    val online by ts.connected.collectAsState()
     val remoteTmuxName by ts.remoteTmuxName.collectAsState()
     val remoteZmxName by ts.remoteZmxName.collectAsState()
     // 只有侧通道确认过"确实附加上了"才敢说「已离开 tmux」；tmux 缺失/启动失败会回落普通 shell，
@@ -224,8 +225,8 @@ fun TerminalScreen(
     val setupHint = stringResource(R.string.zmx_plain_hint)
     val setupAction = stringResource(if (zmxState.check?.blocked == true || zmxState.phase == ZmxPhase.ERROR)
         R.string.zmx_host_status else R.string.zmx_setup)
-    LaunchedEffect(zmxState.phase) {
-        if (!setupHintShown && !showZmx && remoteZmxName == null &&
+    LaunchedEffect(zmxState.phase, online, showZmx) {
+        if (online && !setupHintShown && !showZmx && remoteZmxName == null &&
             (zmxState.phase == ZmxPhase.NOT_INSTALLED || zmxState.phase == ZmxPhase.ERROR ||
                 (zmxState.phase == ZmxPhase.READY && !zmxState.exclusiveReady))) {
             setupHintShown = true
@@ -244,7 +245,8 @@ fun TerminalScreen(
     LaunchedEffect(ts.id) {
         if (ts.host.persistence == SessionPersistence.ZMX) {
             val phase = ts.zmxState.value.phase
-            if (phase == ZmxPhase.IDLE || phase == ZmxPhase.ERROR) onZmxRefresh()
+            // New shells are already checked by requestZmxPickerWhenReady.
+            if ((phase == ZmxPhase.IDLE && remoteZmxName != null) || phase == ZmxPhase.ERROR) onZmxRefresh()
         } else if (ts.host.persistence == SessionPersistence.TMUX) {
             val phase = ts.tmuxState.value.phase
             if (phase == TmuxPhase.IDLE || phase == TmuxPhase.ERROR) onTmuxRefresh()
@@ -646,6 +648,7 @@ fun TerminalScreen(
                 onOpenSessions = {
                     keyboard?.hide()
                     if (ts.host.persistence == SessionPersistence.ZMX) {
+                        setupHintShown = true
                         if (!zmxState.busy) onZmxRefresh()
                         showZmx = true
                     } else {

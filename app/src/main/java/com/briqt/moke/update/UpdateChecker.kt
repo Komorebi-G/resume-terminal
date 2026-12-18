@@ -33,10 +33,12 @@ data class UpdateInfo(val tag: String, val url: String)
 
 /** 从 GitHub Releases 查最新版并与当前版本比对。 */
 object UpdateChecker {
-    const val REPO_URL = "https://github.com/briqt/moke"
-    private const val LATEST_API = "https://api.github.com/repos/briqt/moke/releases/latest"
+    const val UPSTREAM_URL = "https://github.com/briqt/moke"
+    private const val PROJECT = "Komorebi-G/resume-terminal"
+    const val REPO_URL = "https://github.com/$PROJECT"
+    private const val LATEST_API = "https://api.github.com/repos/$PROJECT/releases/latest"
     // 含预发布时必须用列表接口：/releases/latest 按 GitHub 定义只返回正式版。
-    private const val LIST_API = "https://api.github.com/repos/briqt/moke/releases?per_page=20"
+    private const val LIST_API = "https://api.github.com/repos/$PROJECT/releases?per_page=20"
 
     suspend fun check(
         current: String,

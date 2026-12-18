@@ -90,10 +90,7 @@ fun ForwardPanel(
     val available = candidates.filter { c -> entries.none { it.remotePort == c.port } }
     fun edit(item: Entry?) { editing = item; adding = true }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
+    TerminalBottomSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.fwd_title), modifier = Modifier.weight(1f),

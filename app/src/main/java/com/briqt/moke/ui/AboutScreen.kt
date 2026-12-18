@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Update
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,7 +102,6 @@ fun AboutScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            // This local fork does not have a release feed; do not offer Moke APKs as updates.
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.heightIn(min = 48.dp),
@@ -109,13 +109,26 @@ fun AboutScreen(
                 InfoLabel(stringResource(R.string.label_version))
                 Text("v$version", fontFamily = MokeMono, modifier = Modifier.weight(1f))
             }
+            // Public releases have a separate package and cannot upgrade a personal build.
+            if (context.packageName == "dev.lbh.remotework") {
+                NavRow(
+                    Icons.Filled.Update,
+                    stringResource(R.string.release_page),
+                    stringResource(R.string.release_page_description),
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${UpdateChecker.REPO_URL}/releases/latest")))
+                        }
+                    },
+                )
+            }
             NavRow(
                 Icons.Filled.Code,
                 stringResource(R.string.fork_github_repo),
-                FORK_REPO_URL.removePrefix("https://"),
+                UpdateChecker.REPO_URL.removePrefix("https://"),
                 onClick = {
                     runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(FORK_REPO_URL)))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.REPO_URL)))
                     }
                 },
             )
@@ -125,7 +138,7 @@ fun AboutScreen(
                 REPO_LABEL,
                 onClick = {
                     runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.REPO_URL)))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.UPSTREAM_URL)))
                     }
                 },
             )
@@ -134,8 +147,7 @@ fun AboutScreen(
 }
 
 /** 仓库地址的展示形态（去掉协议前缀，副标题里更干净）。 */
-private val REPO_LABEL = UpdateChecker.REPO_URL.removePrefix("https://")
-private const val FORK_REPO_URL = "https://github.com/Komorebi-G/resume-terminal"
+private val REPO_LABEL = UpdateChecker.UPSTREAM_URL.removePrefix("https://")
 
 @Composable
 private fun InfoLabel(text: String) {

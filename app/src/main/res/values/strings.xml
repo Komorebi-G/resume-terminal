@@ -348,12 +348,12 @@
     <string name="transfer_create_failed">Could not create the file in the download folder</string>
 
     <!-- 传输层（终端内提示，换行 \r\n 由代码补） -->
-    <string name="ssh_via_jump">[moke] Connecting via jump host %1$s…</string>
+    <string name="ssh_via_jump">[Resume] Connecting via jump host %1$s…</string>
     <string name="ssh_connection_lost">[SSH connection lost: %1$s]</string>
-    <string name="startup_command_exited">[moke] startup command \"%1$s\" exited with %2$d</string>
+    <string name="startup_command_exited">[Resume] startup command \"%1$s\" exited with %2$d</string>
     <string name="mosh_unavailable">[mosh unavailable] This build has no bundled mosh native component (arm64-v8a only). Use SSH instead, or install a build with mosh.</string>
-    <string name="mosh_bootstrapping">[moke] Bootstrapping mosh-server over SSH…</string>
-    <string name="mosh_client_starting">[moke] mosh-server UDP port %1$d, starting mosh-client…</string>
+    <string name="mosh_bootstrapping">[Resume] Bootstrapping mosh-server over SSH…</string>
+    <string name="mosh_client_starting">[Resume] mosh-server UDP port %1$d, starting mosh-client…</string>
     <string name="mosh_connect_failed">[mosh failed: %1$s]</string>
     <string name="hostkey_first_seen">First connection to %1$s; host fingerprint saved: %2$s</string>
     <string name="hostkey_changed">Host key changed. Connection refused.\nSaved  %1$s\nReceived  %2$s\nVerify the new key with the host administrator before clearing the old fingerprint in host settings.</string>
@@ -436,13 +436,15 @@
     <string name="include_prerelease">Include pre-releases</string>
     <string name="include_prerelease_sub">Count rc pre-releases when checking for updates. They carry new features early and may be unstable.</string>
     <string name="github_repo">Moke upstream source</string>
+    <string name="release_page">Latest release</string>
+    <string name="release_page_description">See release notes and downloads on GitHub</string>
     <string name="fork_github_repo">Resume Terminal source and feedback</string>
     <string name="about_fork_description">A personal fork based on briqt’s Moke, tailored to Linux / WSL development habits. The original client and core features come from Moke. This is a derivative project, independently maintained, with the upstream copyright and GPL-3.0-or-later license preserved.</string>
 
     <!-- 0.1.20: credential store / connect feedback / font notes -->
     <string name="hosts_unreadable_title">Saved connections cannot be decrypted</string>
     <string name="hosts_unreadable_hint">They are encrypted with a key held in this device\'s keystore, and that key is gone — usually after restoring a backup onto a new device. The old data is kept untouched and nothing new will be written over it. Clear the app\'s data to start fresh.</string>
-    <string name="ssh_connecting">[moke] Connecting to %1$s…</string>
+    <string name="ssh_connecting">[Resume] Connecting to %1$s…</string>
     <string name="mosh_bootstrap_unparsed">No MOSH CONNECT line in the mosh-server output:\n%1$s</string>
     <string name="font_note_jetbrains_mono">Bundled default · crisp and refined; CJK falls back to the fallback font</string>
     <string name="font_note_noto_sans_sc">Bundled CJK fallback · Noto Sans SC subset (common Han characters)</string>

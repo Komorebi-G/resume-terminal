@@ -484,13 +484,23 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     // zmx is a PTY keeper, not a terminal multiplexer. Its sessions are the same
     // processes and screen contents seen from the desktop and from this app.
     fun refreshZmx(ts: TermSession) = viewModelScope.launch(Dispatchers.IO) {
-        ts.zmxMutex.withLock { refreshZmxLocked(ts, retryUntilReady = true) }
+        ts.zmxMutex.withLock {
+            // Reading a fingerprint can take longer than the discovery timeout. A pending
+            // takeover already has a control channel, even while the PTY is not attached.
+            if (ts.remoteZmxName.value == null) {
+                combine(ts.alive, ts.connected) { alive, ready -> !alive || ready }.first { it }
+            }
+            if (ts.alive.value) refreshZmxLocked(ts, retryUntilReady = true)
+        }
     }
 
     private suspend fun refreshZmxLocked(ts: TermSession, retryUntilReady: Boolean) {
         val previous = ts.zmxState.value.copy(notice = null, message = null)
         ts.zmxState.value = previous.copy(
-            phase = if (previous.phase == ZmxPhase.READY) ZmxPhase.READY else ZmxPhase.CHECKING,
+            phase = when (previous.phase) {
+                ZmxPhase.READY, ZmxPhase.NOT_INSTALLED -> previous.phase
+                else -> ZmxPhase.CHECKING
+            },
             busy = true,
             message = null,
         )

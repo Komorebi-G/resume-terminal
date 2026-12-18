@@ -344,12 +344,12 @@
     <string name="transfer_create_failed">无法在下载目录中创建文件</string>
 
     <!-- 传输层（终端内提示，换行 \r\n 由代码补） -->
-    <string name="ssh_via_jump">[moke] 经跳板机 %1$s 连接…</string>
+    <string name="ssh_via_jump">[续端] 经跳板机 %1$s 连接…</string>
     <string name="ssh_connection_lost">[SSH 连接中断: %1$s]</string>
-    <string name="startup_command_exited">[moke] 启动命令 \"%1$s\" 已退出（%2$d）</string>
+    <string name="startup_command_exited">[续端] 启动命令 \"%1$s\" 已退出（%2$d）</string>
     <string name="mosh_unavailable">[mosh 不可用] 此安装包未内置 mosh native 组件（当前仅 arm64-v8a）。请改用 SSH 协议，或安装含 mosh 的版本。</string>
-    <string name="mosh_bootstrapping">[moke] 正在通过 SSH 引导 mosh-server…</string>
-    <string name="mosh_client_starting">[moke] mosh-server UDP 端口 %1$d，启动 mosh-client…</string>
+    <string name="mosh_bootstrapping">[续端] 正在通过 SSH 引导 mosh-server…</string>
+    <string name="mosh_client_starting">[续端] mosh-server UDP 端口 %1$d，启动 mosh-client…</string>
     <string name="mosh_connect_failed">[mosh 连接失败: %1$s]</string>
     <string name="hostkey_first_seen">首次连接 %1$s，已记录主机指纹 %2$s</string>
     <string name="hostkey_changed">主机密钥已变更，已拒绝连接。\n记录的指纹  %1$s\n当前指纹  %2$s\n请先核实主机身份。确认密钥更换无误后，再到主机设置中清除旧指纹并重新连接。</string>
@@ -432,13 +432,15 @@
     <string name="include_prerelease">包含预览版</string>
     <string name="include_prerelease_sub">检查更新时也算上 rc 预览版。预览版用于抢先验证新功能，可能不稳定。</string>
     <string name="github_repo">Moke 上游源码</string>
+    <string name="release_page">查看最新版本</string>
+    <string name="release_page_description">在 GitHub 查看更新说明和安装包</string>
     <string name="fork_github_repo">续端源码与反馈</string>
     <string name="about_fork_description">基于 briqt 的 Moke 改进，按个人 Linux / WSL 开发习惯特化。原有客户端与主要功能来自 Moke，并非完全原创，也不是 Moke 官方版本。保留上游版权与 GPL-3.0-or-later 许可。</string>
 
     <!-- 0.1.20：凭据存储 / 连接反馈 / 字体说明 -->
     <string name="hosts_unreadable_title">保存的连接无法解密</string>
     <string name="hosts_unreadable_hint">连接凭据由本机密钥库里的密钥加密，而那个密钥已经不在了——通常发生在把备份恢复到新设备之后。原数据保持原样，不会被任何新写入覆盖。要重新开始，请清除应用数据。</string>
-    <string name="ssh_connecting">[moke] 正在连接 %1$s…</string>
+    <string name="ssh_connecting">[续端] 正在连接 %1$s…</string>
     <string name="mosh_bootstrap_unparsed">未从 mosh-server 输出里解析到 MOSH CONNECT：\n%1$s</string>
     <string name="font_note_jetbrains_mono">内置默认 · 精致清晰，中文走回退字体</string>
     <string name="font_note_noto_sans_sc">内置中文回退 · 思源黑体子集（常用汉字），开箱中文好看</string>
