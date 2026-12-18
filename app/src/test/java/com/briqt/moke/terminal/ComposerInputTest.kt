@@ -21,7 +21,7 @@ class ComposerInputTest {
             val action = ComposerInput.shortcut("rm example", key)
             assertEquals("", action.text)
             assertEquals(key, action.key)
-            assertEquals("", action.remainingDraft)
+            assertEquals("rm example", action.remainingDraft)
         }
     }
     @Test fun codexModeAndQuestionPickerPreserveUnsentPrompt() {
@@ -42,14 +42,14 @@ class ComposerInputTest {
         }
     }
     @Test fun enterCanExecuteCompletedRemoteCommandWithEmptyLocalDraft() {
-        assertEquals("\r", ComposerInput.send("", true).key)
-        assertEquals("", ComposerInput.send("", false).key)
+        assertEquals("\r", ComposerInput.shortcut("", KeySeq.encode(KeyId.Enter)).key)
+        assertEquals("", ComposerInput.send("").key)
     }
-    @Test fun multilinePromptKeepsExactTextAndSeparateSubmissionKey() {
+    @Test fun multilinePromptKeepsExactTextWithoutAppendingEnter() {
         val prompt = "检查代码\n解释中文和😀"
-        val action = ComposerInput.send(prompt, true)
+        val action = ComposerInput.send(prompt)
         assertEquals(prompt, action.text)
-        assertEquals("\r", action.key)
+        assertEquals("", action.key)
         assertEquals("", action.remainingDraft)
     }
     @Test fun modifierLetterCanBeInsertedAnywhereInLocalDraft() {

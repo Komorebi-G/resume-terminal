@@ -41,7 +41,9 @@ class MokeTransferService : Service() {
         val transfers = (application as MokeApplication).transfers
         transfers.tasks.onEach { list ->
             val active = list.filter { it.active }
-            if (active.isEmpty()) {
+            // A delayed start may arrive after the queue empties. Let
+            // onStartCommand acknowledge foreground startup before stopping.
+            if (active.isEmpty() && started) {
                 stopForegroundCompat()
                 stopSelf()
             } else if (started) {
@@ -69,17 +71,16 @@ class MokeTransferService : Service() {
 
     private fun build(active: List<TransferTask>): android.app.Notification {
         val running = active.firstOrNull { it.state == com.briqt.moke.terminal.sftp.TransferState.RUNNING }
-            ?: active.first()
+            ?: active.firstOrNull()
         val text = if (active.size > 1) {
-            localized(R.string.notif_transfer_multi, running.name, active.size)
+            localized(R.string.notif_transfer_multi, running?.name.orEmpty(), active.size)
         } else {
-            running.name
+            running?.name.orEmpty()
         }
         val b = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(localized(R.string.notif_transfer_title))
             .setContentText(text)
-            .setSubText(RemotePath.formatSize(running.done) + (if (running.total > 0) " / " + RemotePath.formatSize(running.total) else ""))
             .setOngoing(true)
             .setShowWhen(false)
             .setContentIntent(
@@ -89,8 +90,11 @@ class MokeTransferService : Service() {
                 )
             )
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        val fraction = running.fraction
-        if (fraction != null) b.setProgress(100, (fraction * 100).toInt(), false) else b.setProgress(0, 0, true)
+        if (running != null) {
+            b.setSubText(RemotePath.formatSize(running.done) + (if (running.total > 0) " / " + RemotePath.formatSize(running.total) else ""))
+            val fraction = running.fraction
+            if (fraction != null) b.setProgress(100, (fraction * 100).toInt(), false) else b.setProgress(0, 0, true)
+        }
         return b.build()
     }
 

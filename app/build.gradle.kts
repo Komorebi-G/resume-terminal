@@ -14,9 +14,9 @@ android {
         applicationId = "dev.lbh.remotework"
         minSdk = 24
         targetSdk = 35
-        // Keep the 0.1.5 baseline; increment for the terminal rendering fix APK.
-        versionCode = 10
-        versionName = "0.1.5"
+        // Shared port forwarding, host checks and searchable terminals.
+        versionCode = 39
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // mosh native 目前仅提供 arm64-v8a 预编译（scripts/build-mosh-native.sh）；其它 ABI 后续补齐。
@@ -43,7 +43,8 @@ android {
             isDebuggable = true
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -53,6 +54,16 @@ android {
                 signingConfigs.getByName("release")
             else
                 signingConfigs.getByName("debug")
+        }
+        create("optimized") {
+            initWith(getByName("release"))
+            // Same package and local certificate as previous debug APKs: upgrade
+            // the installed app while preserving hosts, settings and credentials.
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isProfileable = true
+            matchingFallbacks += "release"
         }
     }
 

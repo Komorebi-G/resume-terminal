@@ -1,65 +1,469 @@
-#!/bin/sh
-# Added for Resume Terminal, 2026-09-30 to 2026-10-01.
+#!/usr/bin/env python3
+# Resume Terminal companion wrapper; RESUME_SINGLE_DEVICE_V1.
+# Desktop terminal cleanup revision: RESUME_TERMINAL_RESET_V1.
+# Terminal title metadata revision: RESUME_TERMINAL_TITLE_V1.
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Resume Terminal companion wrapper
-set -eu
-export ZMX_DIR="$HOME/.local/state/resume-terminal/zmx"
-export ZMX_NO_DETACH_KEY=1
-unset ZMX_SESSION_PREFIX
-zmx_bin="$HOME/.local/share/resume-terminal/bin/zmx"
-if [ ! -x "$zmx_bin" ]; then
-    zmx_bin=$(command -v zmx || true)
-fi
-if [ -z "$zmx_bin" ] && [ -x "$HOME/.local/bin/zmx" ]; then
-    zmx_bin="$HOME/.local/bin/zmx"
-fi
-if [ -z "$zmx_bin" ]; then
-    echo 'zmx is missing. Use the phone persistent terminal panel to install the Linux companion.' >&2
-    exit 127
-fi
-case "${1:-}" in
-    -h|--help)
-        echo 'Usage: remote-work [--list | SESSION [PROGRAM ...]]'
-        echo 'Without arguments, pick a running terminal or name a new one.'
-        exit 0 ;;
-    -l|--list) exec "$zmx_bin" list ;;
-esac
-if [ "$#" -gt 0 ]; then
-    session_name="$1"
-    shift
-else
-    sessions=$("$zmx_bin" list --short)
-    previous_ifs=$IFS
-    IFS='
-'
-    set -f
-    index=0
-    if [ -n "$sessions" ]; then
-        printf 'Persistent terminals:\n'
-        for candidate in $sessions; do
-            index=$((index + 1))
-            printf '  %d) %s\n' "$index" "$candidate"
-        done
-    fi
-    printf 'Number to resume or name to create: '
-    IFS= read -r choice
-    session_name=$choice
-    index=0
-    for candidate in $sessions; do
-        index=$((index + 1))
-        if [ "$choice" = "$index" ]; then session_name=$candidate; break; fi
-    done
-    set +f
-    IFS=$previous_ifs
-fi
-session_bytes=$(LC_ALL=C; printf '%s' "${#session_name}")
-invalid=no
-case "$session_name" in *[![:space:]]*) ;; *) invalid=yes ;; esac
-case "$session_name" in
-    ''|*/*|*\\*|-*|.|..|*[[:cntrl:]]*) invalid=yes ;;
-esac
-if [ "$invalid" = yes ] || [ "$session_bytes" -gt 64 ]; then
-    echo 'Use a name up to 64 UTF-8 bytes, without slashes, control characters or a leading dash.' >&2
-    exit 2
-fi
-exec "$zmx_bin" attach "$session_name" "$@"
+"""One owner per persistent terminal; detaching clients never kills the task."""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import urllib.parse
+import uuid
+
+STATE = Path.home() / ".local/state/resume-terminal/zmx"
+LOCKS = STATE.parent / "owners"
+ENV = dict(os.environ, ZMX_DIR=str(STATE), ZMX_NO_DETACH_KEY="1")
+CURRENT_SESSION = ENV.pop("ZMX_SESSION", None)
+ENV.pop("ZMX_SESSION_PREFIX", None)
+MARKER = "__RESUME_ZMX_"
+# termios only restores the PTY driver. Mouse/focus reporting lives in the
+# desktop terminal emulator and survives clear unless explicitly disabled.
+DESKTOP_RESTORE = (
+    b"\033[?9l\033[?1000l\033[?1001l\033[?1002l\033[?1003l"
+    b"\033[?1004l\033[?1005l\033[?1006l\033[?1007l\033[?1015l\033[?1016l"
+    b"\033[?2004l\033[?1l\033>\033[?1049l\033[?25h\033[0m"
+)
+
+def notice(kind, payload):
+    encoded = urllib.parse.quote(json.dumps(payload, ensure_ascii=True), safe="")
+    sys.stdout.write("\033]0;" + MARKER + kind + "__" + encoded + "\007")
+    sys.stdout.flush()
+
+def valid_name(name):
+    return (bool(name.strip()) and len(name.encode()) <= 64
+            and not name.startswith("-") and name not in (".", "..")
+            and not any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in name))
+
+def start_time(pid):
+    try:
+        # comm may contain spaces or parentheses; starttime is field 22.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+def zmx_path():
+    candidates = [Path.home() / ".local/share/resume-terminal/bin/zmx",
+                  Path(shutil.which("zmx") or "/nonexistent"),
+                  Path.home() / ".local/bin/zmx"]
+    return next((str(p) for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+
+def listing(binary):
+    result = subprocess.run([binary, "list"], env=ENV, capture_output=True, text=True, timeout=8)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Cannot read persistent terminals.")
+    entries = {}
+    for line in result.stdout.splitlines():
+        fields = dict(field.split("=", 1) for field in line.strip().split("\t") if "=" in field)
+        if "name" in fields:
+            entries[fields["name"]] = fields
+    return entries, result.stdout
+
+def read_record(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+def write_record(path, record):
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex)
+    try:
+        temporary.write_text(json.dumps(record, ensure_ascii=True))
+        temporary.chmod(0o600)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+def decoded_title(value):
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode("utf-8")
+    except (ValueError, UnicodeError):
+        return None
+    return "".join(c for c in raw if ord(c) >= 32 and not 127 <= ord(c) < 160).strip()[:256]
+
+class TitleTracker:
+    """Observe OSC 0/2 without holding up terminal output or transmitting history.
+
+    zmx labels belong to the running PTY, so recreating the same name cannot
+    inherit a previous task's title. Its label alphabet requires base64url.
+    """
+    def __init__(self, binary, name, saved=None):
+        self.binary, self.name, self.current = binary, name, saved
+        self.state, self.body = "text", bytearray()
+        self.pending = None
+        self.condition = threading.Condition()
+        self.stopped = False
+        self.writer = threading.Thread(target=self.write_titles, daemon=True)
+        self.writer.start()
+
+    def submit(self):
+        raw = bytes(self.body)
+        if not raw.startswith((b"0;", b"2;")):
+            return
+        title = raw[2:].decode("utf-8", errors="replace")
+        title = "".join(c for c in title if ord(c) >= 32 and not 127 <= ord(c) < 160).strip()[:256]
+        if title.startswith(MARKER):
+            return
+        encoded = base64.urlsafe_b64encode(title.encode()).decode().rstrip("=")
+        with self.condition:
+            if encoded != self.current:
+                self.current = encoded
+                self.pending = encoded
+                self.condition.notify()
+
+    def feed(self, data):
+        index = 0
+        while index < len(data):
+            if self.state == "text":
+                index = data.find(b"\033", index)
+                if index < 0:
+                    return
+            byte = data[index]
+            index += 1
+            if self.state == "text":
+                if byte == 27:
+                    self.state = "escape"
+            elif self.state == "escape":
+                if byte == ord("]"):
+                    self.body.clear()
+                    self.state = "osc"
+                elif byte != 27:
+                    self.state = "text"
+            elif self.state == "osc":
+                if byte == 7:
+                    self.submit()
+                    self.state = "text"
+                elif byte == 27:
+                    self.state = "osc_escape"
+                elif len(self.body) < 4096:
+                    self.body.append(byte)
+                else:
+                    self.state = "discard"
+            elif self.state == "osc_escape":
+                if byte == ord("\\"):
+                    self.submit()
+                    self.state = "text"
+                else:
+                    self.body.extend((27, byte))
+                    self.state = "osc" if len(self.body) <= 4096 else "discard"
+            elif self.state == "discard":
+                if byte == 7:
+                    self.state = "text"
+                elif byte == 27:
+                    self.state = "discard_escape"
+            elif self.state == "discard_escape":
+                self.state = "text" if byte == ord("\\") else "discard"
+
+    def write_titles(self):
+        while True:
+            with self.condition:
+                while self.pending is None and not self.stopped:
+                    self.condition.wait()
+                if self.pending is None:
+                    return
+                encoded, self.pending = self.pending, None
+            if encoded is not None:
+                try:
+                    subprocess.run([self.binary, "set", self.name, "resume_title=" + encoded],
+                                   env=ENV, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+    def close(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify()
+        self.writer.join(timeout=1.5)
+
+def try_lock(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+@contextlib.contextmanager
+def operation_lock(handle):
+    deadline = time.monotonic() + 8
+    while not try_lock(handle):
+        if time.monotonic() > deadline:
+            raise RuntimeError("Another handoff is still completing. Please retry.")
+        time.sleep(.03)
+    try:
+        yield
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+class Interrupted(Exception):
+    pass
+
+class Owner:
+    def __init__(self, binary, name, device, app):
+        self.binary, self.name, self.device, self.app = binary, name, device, app
+        LOCKS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(LOCKS, 0o700)
+        key = hashlib.sha256(name.encode()).hexdigest()
+        self.record = LOCKS / (key + ".json")
+        # Lock files must never be unlinked: all contenders must lock the same inode.
+        self.operation = open(LOCKS / (key + ".operation"), "a+")
+        self.connection = open(LOCKS / (key + ".connection"), "a+")
+        self.token = uuid.uuid4().hex
+        self.owns = False
+        self.child = None
+        self.title_tracker = None
+        self.output_thread = None
+        self.output_stopped = threading.Event()
+        self.attributes = None
+        self.original_attributes = termios.tcgetattr(sys.stdin.fileno())
+        self.original_flags = {fd: fcntl.fcntl(fd, fcntl.F_GETFL) for fd in (0, 1)}
+
+    def current(self, entries):
+        record = read_record(self.record)
+        if try_lock(self.connection):
+            fcntl.flock(self.connection, fcntl.LOCK_UN)
+            entry = entries.get(self.name, {})
+            if int(entry.get("clients", 0)) > 0:
+                return {"device": record.get("device", "其他终端"),
+                        "token": "legacy:" + entry.get("pid", "")}
+            return None
+        return {"device": record.get("device", "其他终端"),
+                "token": record.get("token", "unknown")}
+
+    def attach(self, expected, command, existing_only, new_only=False):
+        """The same critical section checks occupancy, revokes, and claims."""
+        with operation_lock(self.operation):
+            entries, _ = listing(self.binary)
+            if existing_only and self.name not in entries:
+                raise RuntimeError("Saved terminal no longer exists. Choose another terminal.")
+            if new_only and self.name in entries:
+                raise RuntimeError("已有同名终端，请从侧栏进入。")
+            occupied = self.current(entries)
+            if occupied and (expected is None or expected != occupied["token"]):
+                return occupied
+            if occupied:
+                old = read_record(self.record)
+                old["revoked_by"] = self.device
+                write_record(self.record, old)
+                pid = old.get("pid")
+                if (not occupied["token"].startswith("legacy:") and pid
+                        and start_time(pid) == old.get("started")):
+                    # This is our connection supervisor, never the persistent task PID.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGTERM)
+                # Also detach legacy clients, including an orphan after a supervisor crash.
+                result = subprocess.run([self.binary, "detach"],
+                    env=dict(ENV, ZMX_SESSION=self.name), capture_output=True, timeout=8)
+                if result.returncode and self.name in listing(self.binary)[0]:
+                    raise RuntimeError("Could not detach the previous device. Please retry.")
+            deadline = time.monotonic() + 5
+            while not try_lock(self.connection):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("The previous device has not disconnected. Please retry.")
+                time.sleep(.03)
+            self.owns = True
+            write_record(self.record, {"token": self.token, "device": self.device,
+                                      "pid": os.getpid(), "started": start_time(os.getpid())})
+            self.restore_tty()
+            # close_fds prevents the zmx daemon from inheriting our lifetime lock.
+            saved_title = entries.get(self.name, {}).get("resume_title")
+            self.title_tracker = TitleTracker(self.binary, self.name, saved_title)
+            self.child = subprocess.Popen([self.binary, "attach", self.name, *command],
+                                          env=ENV, close_fds=True, stdout=subprocess.PIPE)
+            if self.app:
+                notice("ATTACHED", {"name": self.name})
+            restored_title = decoded_title(saved_title) if saved_title else None
+            if restored_title:
+                sys.stdout.write("\033]2;" + restored_title + "\007")
+                sys.stdout.flush()
+            self.output_thread = threading.Thread(target=self.forward_output, daemon=True)
+            self.output_thread.start()
+            return None
+
+    def forward_output(self):
+        while not self.output_stopped.is_set():
+            data = self.child.stdout.read1(8192)
+            if not data:
+                return
+            self.title_tracker.feed(data)
+            try:
+                # zmx makes stdin nonblocking on an open file description that
+                # can also back this supervisor's stdout. Retain every byte
+                # across short writes/EAGAIN rather than silently ending output.
+                view = memoryview(data)
+                while view and not self.output_stopped.is_set():
+                    try:
+                        written = os.write(sys.stdout.fileno(), view)
+                        view = view[written:]
+                    except BlockingIOError:
+                        select.select([], [sys.stdout.fileno()], [], .1)
+            except (BrokenPipeError, OSError):
+                return
+
+    def confirm(self, occupied):
+        if self.app:
+            if self.attributes is None:
+                self.attributes = termios.tcgetattr(sys.stdin.fileno())
+                tty.setraw(sys.stdin.fileno())
+            notice("BUSY", dict(occupied, name=self.name))
+            # Raw mode prevents confirmation text entering the screen or the task.
+            data = bytearray()
+            while True:
+                byte = os.read(sys.stdin.fileno(), 1)
+                if not byte:
+                    return None
+                if byte in (b"\n", b"\r"):
+                    try:
+                        answer = json.loads(data.decode())
+                    except (ValueError, UnicodeError):
+                        data.clear()
+                        continue
+                    if not isinstance(answer, dict):
+                        data.clear()
+                        continue
+                    return answer.get("expected") if answer.get("action") == "takeover" else None
+                data.extend(byte)
+                if len(data) > 2048:
+                    data.clear()
+        print(f'\n“{self.name}”正在 {occupied["device"]} 上使用。')
+        answer = input("接管并断开旧设备？[y/N] ").strip().lower()
+        return occupied["token"] if answer in ("y", "yes", "是") else None
+
+    def restore_tty(self):
+        if self.attributes is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, self.attributes)
+            self.attributes = None
+
+    def interrupt(self, *_):
+        raise Interrupted()
+
+    def run(self, command, existing_only, new_only=False):
+        previous = {s: signal.signal(s, self.interrupt) for s in (signal.SIGHUP, signal.SIGTERM)}
+        try:
+            expected = None
+            while True:
+                occupied = self.attach(expected, command, existing_only, new_only)
+                if occupied is None:
+                    self.child.wait()
+                    break
+                expected = self.confirm(occupied)
+                if expected is None:
+                    return 0
+            return self.child.returncode
+        except Interrupted:
+            return 0
+        finally:
+            for s, handler in previous.items():
+                signal.signal(s, handler)
+            if self.child and self.child.poll() is None:
+                self.output_stopped.set()
+                self.child.terminate()
+                try:
+                    self.child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait(timeout=3)
+            if self.output_thread:
+                self.output_thread.join(timeout=1)
+                self.output_stopped.set()
+                self.output_thread.join(timeout=.3)
+            if self.title_tracker:
+                self.title_tracker.close()
+            if self.child and self.child.stdout:
+                self.child.stdout.close()
+            # A terminated client cannot run its own fcntl cleanup. Restore the
+            # calling terminal's flags as well as its termios attributes.
+            for fd, flags in self.original_flags.items():
+                with contextlib.suppress(OSError):
+                    fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+            if self.child is not None and not self.app:
+                # The child must stop first, so its final output cannot re-enable
+                # reporting. These bytes affect this client, never the task PTY.
+                with contextlib.suppress(OSError):
+                    os.write(sys.stdout.fileno(), DESKTOP_RESTORE)
+                with contextlib.suppress(termios.error, OSError):
+                    # Do not let already queued mouse reports reach the outer shell.
+                    termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            with contextlib.suppress(termios.error, OSError):
+                self.restore_tty()
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, self.original_attributes)
+            record = read_record(self.record)
+            taken_by = record.get("revoked_by") if record.get("token") == self.token else None
+            if taken_by:
+                if self.app:
+                    notice("TAKEN", {"device": taken_by})
+                else:
+                    print(f"\n已被 {taken_by} 接管。任务仍在运行。", flush=True)
+            # Release the lifetime lock BEFORE waiting for the handoff mutex.
+            # Otherwise a contender waiting for us would deadlock.
+            if self.owns:
+                fcntl.flock(self.connection, fcntl.LOCK_UN)
+                with operation_lock(self.operation):
+                    if read_record(self.record).get("token") == self.token:
+                        self.record.unlink(missing_ok=True)
+            self.connection.close()
+            self.operation.close()
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="进入持久终端；同一时间仅允许一个设备使用。")
+    parser.add_argument("--list", "-l", action="store_true", help="列出已有终端")
+    parser.add_argument("--detach", action="store_true", help="离开当前持久终端，任务继续运行")
+    parser.add_argument("--app", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--device", default="电脑 · " + socket.gethostname())
+    parser.add_argument("--existing-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--new-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("name", nargs="?")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    binary = zmx_path()
+    if not binary:
+        parser.error("zmx is missing. Install the Linux companion from the phone.")
+    if args.detach:
+        if not CURRENT_SESSION:
+            parser.error("请在当前持久终端内运行 remote-work --detach。")
+        return subprocess.run([binary, "detach"],
+                              env=dict(ENV, ZMX_SESSION=CURRENT_SESSION)).returncode
+    entries, raw_listing = listing(binary)
+    if args.list:
+        print(raw_listing, end="")
+        return 0
+    if CURRENT_SESSION:
+        parser.error("已经在持久终端内。先用 remote-work --detach 离开，再选择其他终端。")
+    name = args.name
+    if name is None:
+        names = list(entries)
+        print("持久终端（断开连接后任务继续运行）：")
+        for i, candidate in enumerate(names, 1):
+            print(f"  {i}) {candidate}")
+        answer = input("选择编号，或输入新终端名称：").strip()
+        name = names[int(answer) - 1] if answer.isdecimal() and 1 <= int(answer) <= len(names) else answer
+    if not valid_name(name):
+        parser.error("名称需为 1–64 字节，不能含斜线、控制字符或以 - 开头。")
+    if not sys.stdin.isatty():
+        parser.error("Use an interactive terminal (SSH requires -t).")
+    device = "".join(c for c in args.device if ord(c) >= 32 and ord(c) != 127)[:80] or "其他设备"
+    return Owner(binary, name, device, args.app).run(args.command, args.existing_only, args.new_only)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(0)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print("\n" + str(error), file=sys.stderr)
+        sys.exit(1)

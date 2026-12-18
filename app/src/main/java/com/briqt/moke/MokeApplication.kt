@@ -85,15 +85,17 @@ class MokeApplication : Application() {
     }
 
     /**
-     * 进程发生 OOM 时把堆快照写到 app 外部文件目录（`Android/data/<pkg>/files/moke-oom.hprof`），
+     * 进程发生 OOM 时把堆快照写到应用私有、且不会备份的目录，
      * 用于事后定位"到底谁把堆吃满了"。**正式包同样启用**：内存类问题只在真实使用中暴露，
      * 缺了这份快照就只能靠猜。只在崩溃那一刻写一次，正常运行零开销。
      * 包住既有的默认 handler（LeakCanary 也会装 handler，链式委托保证互不吞掉）。
      * 路径预先算好，避免 OOM 时再分配字符串失败。
      */
     private fun installOomHprofDumper() {
-        val dir = getExternalFilesDir(null) ?: filesDir
-        val hprofPath = File(dir, "moke-oom.hprof").absolutePath
+        // Heap snapshots also contain decrypted SSH credentials and terminal
+        // contents. They must never be exported to shared storage or backups.
+        getExternalFilesDir(null)?.let { File(it, "moke-oom.hprof").delete() }
+        val hprofPath = File(noBackupFilesDir, "moke-oom.hprof").absolutePath
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             var t: Throwable? = throwable

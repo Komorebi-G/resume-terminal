@@ -7,6 +7,38 @@ import java.util.Random;
 
 public class TerminalRowTest extends TestCase {
 
+	public void testOverlappingRightwardCopyPreservesSourceStyles() {
+		for (int column = 0; column < 6; column++) {
+			row.setChar(column, 'A' + column, TextStyle.encode(column + 1, 0, 0));
+		}
+		row.copyInterval(row, 0, 4, 2);
+		assertEquals("ABABCD", new String(row.mText, 0, 6));
+		int[] expected = {1, 2, 1, 2, 3, 4};
+		for (int column = 0; column < expected.length; column++) {
+			assertEquals("color at column " + column, expected[column], TextStyle.decodeForeColor(row.getStyle(column)));
+		}
+	}
+
+	public void testOverlappingUnicodeCopyPreservesWideAndCombiningStyles() {
+		long chinese = TextStyle.encode(1, 0, TextStyle.CHARACTER_ATTRIBUTE_BOLD);
+		long combined = TextStyle.encode(2, 0, TextStyle.CHARACTER_ATTRIBUTE_ITALIC);
+		long nextChinese = TextStyle.encode(3, 0, TextStyle.CHARACTER_ATTRIBUTE_UNDERLINE);
+		long latin = TextStyle.encode(4, 0, 0);
+		row.setChar(0, '中', chinese);
+		row.setChar(2, 'e', combined);
+		row.setChar(2, '\u0301', combined);
+		row.setChar(3, '文', nextChinese);
+		row.setChar(5, 'X', latin);
+		row.copyInterval(row, 0, 6, 2);
+		assertEquals("中e\u0301文X", new String(row.mText, row.findStartOfColumn(2),
+			row.findStartOfColumn(8) - row.findStartOfColumn(2)));
+		int[] columns = {2, 4, 5, 7};
+		long[] expected = {chinese, combined, nextChinese, latin};
+		for (int column = 0; column < expected.length; column++) {
+			assertEquals("style at copied glyph " + column, expected[column], row.getStyle(columns[column]));
+		}
+	}
+
 	/** The properties of these code points are validated in {@link #testStaticConstants()}. */
 	private static final int ONE_JAVA_CHAR_DISPLAY_WIDTH_TWO_1 = 0x679C;
 	private static final int ONE_JAVA_CHAR_DISPLAY_WIDTH_TWO_2 = 0x679D;

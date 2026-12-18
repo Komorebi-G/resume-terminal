@@ -95,6 +95,19 @@ public class TerminalRendererTest {
         assertTrue("CJK must be centered without horizontal stretching", actual.sameAs(expected));
     }
 
+    @Test public void warmGlyphMeasurementsPreserveStylesEmojiAndCombiningMarks() {
+        TerminalRenderer reused = new TerminalRenderer(32, typeface, 1.2f, 0.1f);
+        String[] samples = {
+            "中文🙂", "\u001b[1m中文🙂\u001b[0m", "\u001b[3m中文🙂\u001b[0m",
+            "\u001b[1;3m中文🙂\u001b[0m", "中\u0301文e\u0301", "中文🙂"
+        };
+        for (String sample : samples) {
+            Bitmap expected = render(new TerminalRenderer(32, typeface, 1.2f, 0.1f), sample);
+            Bitmap actual = render(reused, sample);
+            assertTrue("cached glyph widths must match a fresh renderer: " + sample, actual.sameAs(expected));
+        }
+    }
+
     private float inkCenter(Bitmap bitmap, TerminalRenderer renderer, int column) {
         double sum = 0, weights = 0;
         for (int x = (int) (column * renderer.mFontWidth); x < (column + 1) * renderer.mFontWidth; x++) {

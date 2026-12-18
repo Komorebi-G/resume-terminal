@@ -11,11 +11,14 @@ import com.briqt.moke.MokeApplication
 import com.briqt.moke.R
 import com.briqt.moke.localized
 import com.briqt.moke.data.Host
+import com.briqt.moke.terminal.PortForwards
 import com.briqt.moke.terminal.HostKeyPrompt
+import com.briqt.moke.terminal.HostCheck
 import com.briqt.moke.terminal.KnownHosts
 import com.briqt.moke.terminal.MokeSessionService
 import com.briqt.moke.terminal.MokeTransferService
 import com.briqt.moke.terminal.TermSession
+import com.briqt.moke.terminal.sftp.RemotePath
 import com.briqt.moke.terminal.Tmux
 import com.briqt.moke.terminal.TmuxDiscovery
 import com.briqt.moke.terminal.TmuxPhase
@@ -43,7 +46,10 @@ import com.briqt.moke.terminal.TerminalThemes
 import com.briqt.moke.update.UpdateChecker
 import com.briqt.moke.update.UpdateInfo
 import com.briqt.moke.update.UpdateStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -86,7 +92,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     data class OpenSessionsRequest(val sessionId: String?)
 
     val hosts: StateFlow<List<Host>> = store.hosts
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * 存量凭据解不开（Keystore 密钥失效，典型是整机备份恢复到新机）。
@@ -219,15 +225,12 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 修复 rc.1 可能把运行态 `tmux attach-session -t '$N'` 污染进保存连接的问题。 */
     private fun repairLegacyTmuxLoginCommands() = viewModelScope.launch(Dispatchers.IO) {
-        val current = store.hosts.first()
-        val repaired = current.map { host ->
-            if (Tmux.isLegacyInjectedLoginCommand(host.loginCommand)) {
-                host.copy(loginCommand = "")
-            } else {
-                host
+        store.hosts.first().filter { Tmux.isLegacyInjectedLoginCommand(it.loginCommand) }.forEach { host ->
+            store.update(host.id) { current ->
+                if (Tmux.isLegacyInjectedLoginCommand(current.loginCommand)) current.copy(loginCommand = "")
+                else current
             }
         }
-        if (repaired != current) store.save(repaired)
     }
 
     // 连接页：固定按项目分组，仅持久化「分组顺序」与「已折叠分组」。
@@ -291,10 +294,26 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val importSuccess: StateFlow<String?> = _importSuccess.asStateFlow()
     fun clearImportSuccess() { _importSuccess.value = null }
 
-    fun save(host: Host) = viewModelScope.launch { store.upsert(host, hosts.value) }
+    fun save(host: Host) = viewModelScope.launch {
+        if (store.upsert(host)) sessions.configureForwards(host)
+    }
+
+    /** A running terminal holds a snapshot. Update only the forwarding fields of the latest profile. */
+    suspend fun saveForwards(ts: TermSession, prefs: PortForwards.Settings): Boolean {
+        var applied: Host? = null
+        val saved = try {
+            store.update(ts.host.id) { current ->
+                if (!current.sameForwardTarget(ts.host)) current
+                else prefs.applyTo(current).also { applied = it }
+            }
+        } catch (_: java.io.IOException) { false }
+        if (!saved) return false
+        sessions.configureForwards(applied ?: return false)
+        return true
+    }
 
     fun delete(host: Host) = viewModelScope.launch {
-        store.delete(host, hosts.value)
+        store.delete(host)
         // 同时忘记指纹：否则服务器换密钥后"删除重建连接"依然连不上（指纹按 host:port 存，与条目无关）。
         if (hosts.value.none { it.id != host.id && it.host == host.host && it.port == host.port }) {
             knownHosts.forget(KnownHosts.idOf(host.host, host.port))
@@ -319,7 +338,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             label = (host.label.ifBlank { host.displayName }) + " " + str(R.string.duplicate_suffix),
             lastConnectedAt = 0L,
         )
-        store.upsert(copy, hosts.value)
+        store.upsert(copy)
     }
 
     fun setSessionGroupBy(g: GroupBy) = viewModelScope.launch { settings.setSessionGroupBy(g) }
@@ -342,7 +361,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 手动拖动重排：持久化新的连接顺序（组内拖动 / 无分组平铺拖动均走此处）。 */
-    fun reorderHosts(newOrder: List<Host>) = viewModelScope.launch { store.save(newOrder) }
+    fun reorderHosts(newOrder: List<Host>) = viewModelScope.launch { store.reorder(newOrder.map { it.id }) }
 
     /** 拖动重排会话（仅内存，无持久化）。 */
     fun reorderSessions(orderedIds: List<String>) = sessions.reorder(orderedIds)
@@ -469,7 +488,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun refreshZmxLocked(ts: TermSession, retryUntilReady: Boolean) {
-        val previous = ts.zmxState.value.copy(notice = null)
+        val previous = ts.zmxState.value.copy(notice = null, message = null)
         ts.zmxState.value = previous.copy(
             phase = if (previous.phase == ZmxPhase.READY) ZmxPhase.READY else ZmxPhase.CHECKING,
             busy = true,
@@ -485,20 +504,33 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(8_000L)
         }
-        ts.zmxState.value = when {
+        val next = when {
             out == null -> previous.copy(phase = ZmxPhase.ERROR, busy = false,
                 message = str(R.string.zmx_control_unavailable))
             else -> when (val result = Zmx.parseDiscovery(out)) {
                 ZmxDiscovery.NotInstalled -> previous.copy(phase = ZmxPhase.NOT_INSTALLED,
-                    sessions = emptyList(), busy = false)
-                is ZmxDiscovery.Ready -> previous.copy(phase = ZmxPhase.READY,
-                    sessions = result.sessions, busy = false)
+                    sessions = emptyList(), busy = false, exclusiveReady = false, titleTrackingReady = false)
+                is ZmxDiscovery.Ready -> {
+                    withContext(Dispatchers.Main.immediate) { sessions.reconcileZmx(ts, result) }
+                    previous.copy(phase = ZmxPhase.READY, sessions = result.sessions,
+                        busy = false, exclusiveReady = result.exclusiveReady, hostId = result.hostId,
+                        titleTrackingReady = result.titleTrackingReady)
+                }
                 ZmxDiscovery.Malformed -> previous.copy(phase = ZmxPhase.ERROR, busy = false,
                     message = str(R.string.zmx_invalid_response))
                 is ZmxDiscovery.Failed -> previous.copy(phase = ZmxPhase.ERROR, busy = false,
                     message = str(R.string.zmx_runtime_error) + "\n" + result.output.take(500))
             }
         }
+        val check = if (out != null && (next.phase != ZmxPhase.READY ||
+                !next.exclusiveReady || !next.titleTrackingReady)) {
+            runCatching {
+                val source = getApplication<Application>().assets.open("companion/check-host.sh")
+                    .bufferedReader().use { it.readText() }
+                ts.transport.exec(HostCheck.command(source), 6_000L)?.let(HostCheck::parse)
+            }.getOrNull()
+        } else null
+        ts.zmxState.value = next.copy(check = check)
     }
 
     /** Explicit setup runs in a separate SSH channel and never writes into the live shell. */
@@ -506,7 +538,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         if (!ts.alive.value || !ts.zmxMutex.tryLock()) return@launch
         try {
             val previous = ts.zmxState.value
-            if (previous.phase !in setOf(ZmxPhase.NOT_INSTALLED, ZmxPhase.ERROR)) return@launch
+            if (previous.check?.blocked == true ||
+                previous.phase !in setOf(ZmxPhase.NOT_INSTALLED, ZmxPhase.ERROR, ZmxPhase.READY)) return@launch
             ts.zmxState.value = previous.copy(phase = ZmxPhase.INSTALLING,
                 busy = true, message = null, notice = null)
             val result = runCatching {
@@ -518,7 +551,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrNull()
             if (result?.ok == true) {
                 refreshZmxLocked(ts, retryUntilReady = false)
-                if (ts.zmxState.value.phase == ZmxPhase.READY) {
+                if (ts.zmxState.value.phase == ZmxPhase.READY && ts.zmxState.value.exclusiveReady) {
                     ts.zmxState.value = ts.zmxState.value.copy(notice = str(R.string.zmx_install_success))
                 }
             } else {
@@ -561,7 +594,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openZmxSession(source: TermSession, name: String): String {
-        val session = sessions.openZmx(source, name, resolveJump(source.host))
+        val host = currentHost(source.host)
+        val session = sessions.openZmx(source, name, resolveJump(host), host)
         ensureSessionService()
         rememberZmxSession(source.host, name)
         return session.id
@@ -580,7 +614,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         target: TmuxSession,
         detachOthers: Boolean = false,
     ): String {
-        val session = sessions.openTmux(source, target, resolveJump(source.host), detachOthers)
+        val host = currentHost(source.host)
+        val session = sessions.openTmux(source, target, resolveJump(host), detachOthers, host = host)
         ensureSessionService()
         rememberTmuxSession(source.host, target.name)
         confirmTmuxAttach(session, target.name)
@@ -635,24 +670,28 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 重连时保留协议级启动命令；tmux 专用会话不能退回成普通 shell。 */
     fun reconnectSession(source: TermSession): String {
-        touchHost(source.host)
+        val host = currentHost(source.host)
+        touchHost(host)
         val session = sessions.open(
-            host = source.host,
-            jumpHost = resolveJump(source.host),
-            initialTitle = source.displayTitle.value,
+            host = host,
+            jumpHost = resolveJump(host),
+            initialTitle = source.title.value,
+            initialCustomTitle = source.customTitle.value,
             remoteTmuxId = source.remoteTmuxId.value,
             remoteTmuxName = source.remoteTmuxName.value,
             remoteZmxName = source.remoteZmxName.value,
-            startupCommand = if (source.host.persistence == SessionPersistence.ZMX) {
+            remoteZmxHostId = source.remoteZmxHostId.value,
+            startupCommand = if (source.remoteZmxName.value != null || source.host.persistence == SessionPersistence.ZMX) {
                 source.remoteZmxName.value?.let { Zmx.attachCommand(it, existingOnly = true) }
             } else source.startupCommand,
+            workspace = source.workspace,
         )
         ensureSessionService()
         // 重连同样要核对是否真的附上了。漏掉这一步，新会话的 tmuxAttached 恒为 null：
         // detach 后提示会退化成「会话已结束」，而 tmux 真的没附上时顶栏还继续标着 tmux ——
         // 正是首次附加时特意用侧通道消灭掉的那种「UI 撒谎」。
         source.remoteTmuxName.value?.let { confirmTmuxAttach(session, it) }
-        if (source.host.persistence == SessionPersistence.ZMX) {
+        if (source.remoteZmxName.value != null || host.persistence == SessionPersistence.ZMX) {
             requestZmxPickerWhenReady(session, source.remoteZmxName.value)
         }
         return session.id
@@ -678,20 +717,32 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
      * - 还没记住 → 先开普通登录壳，连上后侧通道探测，再弹选择器。**不**在连接前另开一条探测连接：
      *   那会多一次握手，还会让探测连接成为 TOFU 的首次信任（指纹静默入库）。
      */
-    fun openSession(host: Host): String {
+    fun openSession(host: Host, reuseExisting: Boolean = true, workspace: com.briqt.moke.terminal.TerminalWorkspace? = null): String {
         touchHost(host)
+        val jumpHost = resolveJump(host)
+        if (reuseExisting) {
+            sessions.sessions.value.lastOrNull { it.usesConnection(host, jumpHost) && it.alive.value &&
+                (workspace == null || it.workspace === workspace) &&
+                when (host.persistence) {
+                    SessionPersistence.ZMX -> it.remoteZmxName.value == host.zmxSessionName.takeIf { name -> name.isNotBlank() }
+                    SessionPersistence.TMUX -> it.remoteTmuxName.value == host.tmuxSessionName
+                    SessionPersistence.NONE -> it.remoteZmxName.value == null && it.remoteTmuxName.value == null
+                }
+            }?.let {
+                if (host.persistence == SessionPersistence.ZMX && host.zmxSessionName.isBlank())
+                    requestZmxPickerWhenReady(it, null)
+                return it.id
+            }
+        }
         if (host.persistence == SessionPersistence.ZMX) {
-            sessions.sessions.value.firstOrNull {
-                it.host.id == host.id && it.remoteZmxName.value == host.zmxSessionName &&
-                    it.remoteZmxName.value != null && it.alive.value
-            }?.let { return it.id }
             val remembered = host.zmxSessionName.takeIf { it.isNotBlank() }
             val ts = sessions.open(
                 host = host,
-                jumpHost = resolveJump(host),
+                jumpHost = jumpHost,
                 initialTitle = remembered,
                 remoteZmxName = remembered,
                 startupCommand = remembered?.let { Zmx.attachCommand(it, existingOnly = true) },
+                workspace = workspace,
             )
             ensureSessionService()
             requestZmxPickerWhenReady(ts, remembered)
@@ -701,9 +752,10 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             .takeIf { host.persistence == SessionPersistence.TMUX && it.isNotBlank() }
         val ts = sessions.open(
             host = host,
-            jumpHost = resolveJump(host),
+            jumpHost = jumpHost,
             remoteTmuxName = remembered,
             startupCommand = remembered?.let { Tmux.attachOrCreateCommand(it) },
+            workspace = workspace,
         )
         ensureSessionService()
         if (remembered != null) {
@@ -714,6 +766,15 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         return ts.id
     }
 
+    fun continueRecentWork(): String? {
+        val recent = sessions.workspaces.recent.value ?: return null
+        val host = hosts.value.firstOrNull { it.id == recent.hostId } ?: return null
+        return openSession(host.copy(persistence = recent.kind,
+            zmxSessionName = if (recent.kind == SessionPersistence.ZMX) recent.name else "",
+            tmuxSessionName = if (recent.kind == SessionPersistence.TMUX) recent.name else ""),
+            workspace = sessions.workspaces.workspace(host.id, recent.kind, recent.name))
+    }
+
     private fun requestZmxPickerWhenReady(ts: TermSession, remembered: String?) = viewModelScope.launch {
         refreshZmx(ts).join()
         if (ts.zmxState.value.phase == ZmxPhase.NOT_INSTALLED) {
@@ -721,6 +782,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             if (remembered != null) rememberZmxSession(ts.host, "")
         }
         if (ts.alive.value && ts.zmxState.value.phase == ZmxPhase.READY &&
+            ts.zmxState.value.exclusiveReady &&
             (remembered == null || ts.zmxState.value.sessions.none { it.name == remembered })) {
             ts.remoteZmxName.value = null
             if (remembered != null) rememberZmxSession(ts.host, "")
@@ -732,6 +794,12 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val zmxPicker: StateFlow<String?> = _zmxPicker.asStateFlow()
 
     fun dismissZmxPicker() { _zmxPicker.value = null }
+
+    /** Keep the waiting attachment and its SSH control channel until another terminal is picked. */
+    fun chooseOtherZmxSession(source: TermSession) {
+        _zmxPicker.value = source.id
+        refreshZmx(source)
+    }
 
     fun pickZmxSession(sourceId: String, name: String): String? {
         val source = sessions.get(sourceId) ?: return null
@@ -772,15 +840,19 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     /** 复制会话：用同一主机再开一个独立连接，沿用来源的标题/前缀并加不重复标记。源不存在时返回 null。 */
     fun duplicateSession(id: String): String? {
         val src = sessions.get(id) ?: return null
-        touchHost(src.host)
-        if (src.host.persistence == SessionPersistence.ZMX) {
+        val host = currentHost(src.host)
+        touchHost(host)
+        if (host.persistence == SessionPersistence.ZMX) {
             // A new terminal starts with the persistent session picker, never an unprotected shell.
-            return openSession(src.host.copy(zmxSessionName = ""))
+            return openSession(host.copy(zmxSessionName = ""))
         }
-        val newId = sessions.open(src.host, resolveJump(src.host), carryFrom = src).id
+        val newId = sessions.open(host, resolveJump(host), carryFrom = src).id
         ensureSessionService()
         return newId
     }
+
+    /** Reconnect with the edited endpoint; an open session holds only its original snapshot. */
+    private fun currentHost(snapshot: Host): Host = hosts.value.firstOrNull { it.id == snapshot.id } ?: snapshot
 
     /** 解析主机的跳板机（避免自引用；空/无效返回 null）。 */
     private fun resolveJump(host: Host): Host? = host.jumpHostId
@@ -828,10 +900,18 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 打开文件页；[from] 非空（从终端 ⋮ 进）时尝试以终端当前目录为起点。 */
     fun openFiles(host: Host, from: TermSession? = null) {
-        filesController.open(host, resolveJump(host), from)
+        closeFiles()
+        val current = currentHost(host)
+        val jump = resolveJump(current)
+        filesController.open(current, jump, from?.takeIf { it.usesConnection(current, jump) })
     }
 
-    fun closeFiles() = filesController.close()
+    fun closeFiles() {
+        uploadCheck?.cancel()
+        uploadCheck = null
+        _uploadConflict.value = null
+        filesController.close()
+    }
     fun filesNavigate(path: String) = filesController.navigate(path)
     fun filesUp() = filesController.up()
     fun filesRefresh() = filesController.refresh()
@@ -848,26 +928,37 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     private val _uploadConflict = MutableStateFlow<UploadConflict?>(null)
     val uploadConflict: StateFlow<UploadConflict?> = _uploadConflict.asStateFlow()
 
-    /** 选好文件后先查远端是否已有同名：有就先问，没有就直接传。 */
-    fun uploadHere(uris: List<android.net.Uri>) = viewModelScope.launch {
-        if (filesState.value.host == null || filesState.value.path.isBlank()) return@launch
-        val names = uris.map { displayNameOfUri(it) }
-        val clash = filesController.existingNames(names)
-        if (clash.isEmpty()) startUpload(uris) else _uploadConflict.value = UploadConflict(uris, clash)
+    private var uploadCheck: Job? = null
+
+    /** Bind the overwrite check, confirmation and transfer to the destination selected together. */
+    fun uploadHere(uris: List<android.net.Uri>) {
+        val target = filesController.uploadTarget() ?: return
+        uploadCheck?.cancel()
+        _uploadConflict.value = null
+        uploadCheck = viewModelScope.launch {
+            try {
+                val names = withContext(Dispatchers.IO) { uris.map { displayNameOfUri(it) } }
+                val clash = filesController.existingNames(target, names) ?: return@launch
+                if (clash.isEmpty()) startUpload(target, uris)
+                else _uploadConflict.value = UploadConflict(uris, clash, target)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Exception) {
+                if (filesState.value.host == target.host) filesController.showError(t)
+            }
+        }
     }
 
     fun confirmUploadOverwrite() {
         val pending = _uploadConflict.value ?: return
         _uploadConflict.value = null
-        startUpload(pending.uris)
+        startUpload(pending.target, pending.uris)
     }
 
     fun dismissUploadConflict() { _uploadConflict.value = null }
 
-    private fun startUpload(uris: List<android.net.Uri>) {
-        val host = filesState.value.host ?: return
-        val dir = filesState.value.path.ifBlank { return }
-        transfers.enqueueUpload(host, uris, dir)
+    private fun startUpload(target: UploadTarget, uris: List<android.net.Uri>) {
+        transfers.enqueueUpload(target.host, uris, target.directory, target.jumpHost)
         ensureTransferService()
     }
 
@@ -878,7 +969,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
         }.getOrNull()
-        return fromCursor ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+        return RemotePath.uploadName(fromCursor ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file")
     }
 
     /**
@@ -894,7 +985,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     /** [treeUri] 为 null=用默认落点（下载/Moke）。 */
     fun download(entry: com.briqt.moke.terminal.sftp.RemoteEntry, treeUri: android.net.Uri?) {
         val host = filesState.value.host ?: return
-        transfers.enqueueDownload(host, entry, treeUri)
+        transfers.enqueueDownload(host, entry, treeUri, filesController.jumpHostSnapshot())
         ensureTransferService()
     }
 
@@ -1015,6 +1106,11 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     // 放在类末尾：init 里要用到上面声明的 settings / appVersion，Kotlin 按声明顺序初始化，提前放会 NPE。
     init {
         repairLegacyTmuxLoginCommands()
+    }
+
+    override fun onCleared() {
+        filesController.close()
+        super.onCleared()
     }
 
     private companion object {

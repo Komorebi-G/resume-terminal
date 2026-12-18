@@ -28,7 +28,7 @@ object ZmxInstaller {
             |sh "${'$'}T/install.sh"
         """.trimMargin()
         val action = "O=${'$'}(sh -c ${quote(script)} 2>&1); R=${'$'}?; " +
-            "printf '__MOKE_ZMX_RC__:%s\\n' \"${'$'}R\"; printf '%s' \"${'$'}O\""
+            "printf '\\n__MOKE_ZMX_RC__:%s\\n' \"${'$'}R\"; printf '%s' \"${'$'}O\""
         return "sh -c ${quote(action)}"
     }
 

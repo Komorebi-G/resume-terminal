@@ -117,14 +117,16 @@ object HostKeyPrompt {
 
     private fun finish(pending: Pending, trusted: Boolean) {
         lock.withLock {
-            if (current === pending) {
-                current = null
-                _pending.compareAndSet(pending.request, null)
-                slotFree.signalAll()
-            }
+            // A timeout and a late UI answer can both hold this same Pending.
+            // Only the first decision may release its waiters; later answers
+            // must not overwrite the trust decision after completion.
+            if (current !== pending) return
+            pending.trusted = trusted
+            pending.done.countDown()
+            current = null
+            _pending.compareAndSet(pending.request, null)
+            slotFree.signalAll()
         }
-        pending.trusted = trusted
-        pending.done.countDown()
     }
 
     private const val TIMEOUT_MS = 120_000L

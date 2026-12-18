@@ -36,20 +36,41 @@ class ZmxSshIntegrationTest {
             SshTransport::class.java.getDeclaredField("ssh").apply { isAccessible = true }.set(transport, client)
             try {
                 assertEquals(ZmxDiscovery.NotInstalled, Zmx.parseDiscovery(transport.exec(Zmx.DISCOVER_CMD)!!))
+                val probe = context.assets.open("companion/check-host.sh").bufferedReader().use { it.readText() }
+                fun checkHost() = checkNotNull(HostCheck.parse(transport.exec(HostCheck.command(probe))!!))
+                val report = checkHost()
+                assertTrue(report.download)
+                assertTrue(report.python.first().isDigit())
+                assertTrue(transport.exec("test ! -e ~/.local && echo UNTOUCHED")!!.contains("UNTOUCHED"))
+                if (args.getString("companion_fixture_offline") == "1") {
+                    assertTrue(transport.exec("RESUME_TEST_OFFLINE_ZMX")!!.endsWith("ready"))
+                    assertFalse(checkHost().download)
+                }
+                val conflict = "mkdir -p ~/.local/bin && echo OTHER > ~/.local/bin/remote-work"
+                transport.exec(conflict)
+                assertTrue("conflict" in checkHost().issues)
+                assertTrue(transport.exec("grep -qx OTHER ~/.local/bin/remote-work && rm ~/.local/bin/remote-work && echo KEPT")!!.contains("KEPT"))
+                assertFalse(checkHost().blocked)
+                fun assertReady() {
+                    val state = Zmx.parseDiscovery(transport.exec(Zmx.DISCOVER_CMD)!!) as ZmxDiscovery.Ready
+                    assertTrue(state.sessions.isEmpty())
+                    assertNotNull(state.hostId)
+                    assertTrue(state.exclusiveReady && state.titleTrackingReady)
+                }
                 val installer = context.assets.open("companion/install.sh").bufferedReader().use { it.readText() }
                 val helper = context.assets.open("companion/remote-work").bufferedReader().use { it.readText() }
                 val command = ZmxInstaller.command(installer, helper)
                 val installed = Zmx.parseAction(transport.exec(command, ZmxInstaller.TIMEOUT_MILLIS)!!)!!
                 assertTrue(installed.output, installed.ok)
-                assertEquals(ZmxDiscovery.Ready(emptyList()), Zmx.parseDiscovery(transport.exec(Zmx.DISCOVER_CMD)!!))
+                assertReady()
                 // Fixture drops the result after execution, as if an SSH channel lost the reply.
                 val lost = transport.exec("RESUME_TEST_DROP_REPLY=1; $command", ZmxInstaller.TIMEOUT_MILLIS)
                 assertNull(lost?.let(Zmx::parseAction))
-                assertEquals(ZmxDiscovery.Ready(emptyList()), Zmx.parseDiscovery(transport.exec(Zmx.DISCOVER_CMD)!!))
+                assertReady()
                 val repeated = Zmx.parseAction(transport.exec(command, ZmxInstaller.TIMEOUT_MILLIS)!!)!!
                 assertTrue(repeated.output, repeated.ok)
                 assertNull(transport.exec("sleep 2", 1_000))
-                assertEquals(ZmxDiscovery.Ready(emptyList()), Zmx.parseDiscovery(transport.exec(Zmx.DISCOVER_CMD)!!))
+                assertReady()
             } finally { transport.close() }
         }
     }

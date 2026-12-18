@@ -3,6 +3,7 @@
 package com.briqt.moke.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.getValue
@@ -154,6 +156,13 @@ fun extraKeyRows(shortcut: QuickShortcut, selectingText: Boolean = false): List<
     ),
 )
 
+fun compactExtraKeyRows(selectingText: Boolean): List<List<ExtraKey>> = listOf(listOf(
+    ExtraKey.Key("TAB", KeyId.Tab),
+    if (selectingText) ExtraKey.Action(ACTION_COPY) else ExtraKey.Key("^C", KeyId.Macro(ctrlOf('c'))),
+    ExtraKey.Key("↑", KeyId.Up), ExtraKey.Key("↓", KeyId.Down),
+    ExtraKey.Key("Enter", KeyId.Enter), ExtraKey.Action(ACTION_COMPOSER), ExtraKey.Action(ACTION_PANEL),
+))
+
 /** 全键盘面板的一个分组（面板是单页竖排，分组只作视觉分区，不再有分段切换）。 */
 data class KeySection(
     val titleRes: Int,
@@ -230,6 +239,7 @@ fun ExtraKeys(
     mods: Modifiers,
     panelOpen: Boolean = false,
     composerOpen: Boolean = false,
+    hasDraft: Boolean = false,
     onKey: (KeyId) -> Unit,
     onToggleMod: (ModKind) -> Unit,
     onAction: (String) -> Unit,
@@ -241,7 +251,7 @@ fun ExtraKeys(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             rows.forEach { row ->
-                KeyRow(row, mods, panelOpen, onKey, onToggleMod, onAction, composerOpen, onLockMod)
+                KeyRow(row, mods, panelOpen, onKey, onToggleMod, onAction, composerOpen, onLockMod, hasDraft)
             }
         }
     }
@@ -257,12 +267,14 @@ private fun KeyRow(
     onAction: (String) -> Unit,
     composerOpen: Boolean = false,
     onLockMod: (ModKind) -> Unit = {},
+    hasDraft: Boolean = false,
 ) {
     val pasteDescription = stringResource(R.string.key_paste)
     val interruptDescription = stringResource(R.string.key_interrupt)
     val modOff = stringResource(R.string.modifier_off)
     val modOnce = stringResource(R.string.modifier_once)
     val modLocked = stringResource(R.string.modifier_locked)
+    val draftSaved = stringResource(R.string.composer_draft_saved)
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         row.forEach { key ->
             val state = if (key is ExtraKey.Mod) mods.state(key.kind) else ModState.Off
@@ -290,7 +302,9 @@ private fun KeyRow(
                 // 一次性修饰用主色实心，锁定态用更强的色块区分——否则分不清"这次有效"和"一直有效"。
                 active = state.active || (isPanel && panelOpen) || (isComposer && composerOpen),
                 locked = state == ModState.Locked,
+                badge = isComposer && hasDraft && !composerOpen,
                 modifier = Modifier.weight(1f).semantics {
+                    if (isComposer && hasDraft && !composerOpen) stateDescription = draftSaved
                     if (isPaste) contentDescription = pasteDescription
                     if (isInterrupt) contentDescription = interruptDescription
                     if (key is ExtraKey.Mod) stateDescription = when (state) {
@@ -411,6 +425,7 @@ private fun KeyCap(
     active: Boolean,
     modifier: Modifier = Modifier,
     locked: Boolean = false,
+    badge: Boolean = false,
     icon: ImageVector? = null,
     repeatable: Boolean = false,
     onClick: () -> Unit,
@@ -462,6 +477,8 @@ private fun KeyCap(
             }
             if (locked) Icon(Icons.Filled.Lock, contentDescription = null,
                 modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(10.dp))
+            if (badge) Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(6.dp)
+                .background(MaterialTheme.colorScheme.primary, CircleShape))
         }
     }
 }
@@ -473,13 +490,14 @@ fun TextBlockComposer(
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     onDismiss: () -> Unit,
-    onSend: (appendEnter: Boolean) -> Unit,
+    onSend: () -> Unit,
     onKey: (KeyId, ctrl: Boolean, alt: Boolean, shift: Boolean) -> Unit,
     focusRequester: FocusRequester,
     isDraftEmpty: () -> Boolean,
     onPaste: () -> Unit,
     onCopy: () -> Unit,
     outputSelected: Boolean,
+    canSend: Boolean = true,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     var multiline by remember { mutableStateOf(false) }
@@ -560,6 +578,7 @@ fun TextBlockComposer(
                                     }
                                 },
                             singleLine = !expanded,
+                            label = { Text(stringResource(R.string.composer_local_draft)) },
                             minLines = if (expanded) 2 else 1,
                             placeholder = { Text(stringResource(if (expanded) R.string.composer_prompt else R.string.composer_field), maxLines = 1) },
                             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MokeMono),
@@ -568,7 +587,8 @@ fun TextBlockComposer(
                                 autoCorrectEnabled = false,
                                 imeAction = if (expanded) ImeAction.Default else ImeAction.Send,
                             ),
-                            keyboardActions = KeyboardActions(onSend = { onSend(true) }),
+                            keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                            supportingText = if (canSend) null else { { Text(stringResource(R.string.composer_wait_connection)) } },
                             leadingIcon = {
                                 IconButton(onClick = { multiline = !multiline }) {
                                     Icon(Icons.Filled.EditNote, contentDescription = stringResource(
@@ -577,12 +597,15 @@ fun TextBlockComposer(
                                 }
                             },
                             trailingIcon = {
-                                IconButton(onClick = { onSend(true) }) {
-                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.composer_send_enter))
+                                IconButton(onClick = onSend, enabled = canSend && value.text.isNotEmpty()) {
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.composer_send))
                                 }
                             },
                         )
                     }
+                }
+                IconButton(onClick = { onKey(KeyId.Enter, false, false, false) }, enabled = canSend) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Enter")
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
@@ -595,7 +618,7 @@ fun TextBlockComposer(
                     TextButton(onClick = { onValueChange(TextFieldValue()) }, enabled = value.text.isNotEmpty()) {
                         Text(stringResource(R.string.composer_clear))
                     }
-                    TextButton(onClick = { onSend(false) }, enabled = value.text.isNotEmpty()) {
+                    TextButton(onClick = onSend, enabled = canSend && value.text.isNotEmpty()) {
                         Text(stringResource(R.string.composer_send))
                     }
                 }

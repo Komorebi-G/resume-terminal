@@ -3,9 +3,12 @@ package com.termux.terminal;
 import android.annotation.SuppressLint;
 import android.os.Handler;
 import android.os.Message;
+import android.view.Choreographer;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 传输无关的终端会话：把 {@link TerminalEmulator}（解析/渲染状态）与一个 {@link TerminalTransport}
@@ -81,6 +84,11 @@ public class TerminalSession extends TerminalOutput {
     public String mSessionName;
 
     final Handler mMainThreadHandler = new MainThreadHandler();
+    private final AtomicBoolean mOutputScheduled = new AtomicBoolean();
+    private final ByteArrayOutputStream mFrameInput = new ByteArrayOutputStream();
+    private boolean mCollectingFrameInput;
+    private boolean mInputFrameScheduled;
+    private final Choreographer.FrameCallback mFlushFrameInput = frameTimeNanos -> flushFrameInput();
 
     private final TerminalTransport mTransport;
     private final Integer mTranscriptRows;
@@ -99,6 +107,11 @@ public class TerminalSession extends TerminalOutput {
     public void updateTerminalSessionClient(TerminalSessionClient client) {
         mClient = client;
         if (mEmulator != null) mEmulator.updateTerminalSessionClient(client);
+    }
+
+    /** Visible terminals follow vsync; background sessions must keep draining without a display. Main thread only. */
+    public void setOutputFramePacing(boolean enabled) {
+        ((MainThreadHandler) mMainThreadHandler).setFramePacing(enabled);
     }
 
     /** 首次调用时初始化 emulator 并启动传输；之后调用则 resize 并通知远端。 */
@@ -156,7 +169,7 @@ public class TerminalSession extends TerminalOutput {
     public void processToEmulator(byte[] buffer, int length) {
         if (length <= 0) return;
         if (mProcessToTerminalIOQueue.write(buffer, 0, length)) {
-            mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
+            if (mOutputScheduled.compareAndSet(false, true)) mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
         }
     }
 
@@ -169,6 +182,61 @@ public class TerminalSession extends TerminalOutput {
     @Override
     public void write(byte[] data, int offset, int count) {
         if (mFinished) return;
+        if (mCollectingFrameInput) {
+            mFrameInput.write(data, offset, count);
+            return;
+        }
+        // A typed key/paste must not overtake wheel events waiting for the next frame.
+        flushFrameInput();
+        writeToTransport(data, offset, count);
+    }
+
+    /** Collect a gesture's remote wheel/arrow reports into one write per display frame. Main thread only. */
+    public void writeInputOnNextFrame(Runnable input) {
+        if (mFinished) return;
+        mCollectingFrameInput = true;
+        try {
+            input.run();
+        } finally {
+            mCollectingFrameInput = false;
+            if (mFrameInput.size() > 0 && !mInputFrameScheduled) {
+                mInputFrameScheduled = true;
+                Choreographer.getInstance().postFrameCallback(mFlushFrameInput);
+            }
+        }
+    }
+
+    private void flushFrameInput() {
+        if (mInputFrameScheduled) {
+            Choreographer.getInstance().removeFrameCallback(mFlushFrameInput);
+            mInputFrameScheduled = false;
+        }
+        if (mFrameInput.size() == 0) return;
+        byte[] bytes = mFrameInput.toByteArray();
+        mFrameInput.reset();
+        if (!mFinished) {
+            try {
+                mTransport.writeScroll(bytes, 0, bytes.length);
+            } catch (Exception e) {
+                Logger.logStackTraceWithMessage(mClient, LOG_TAG, "transport scroll error", e);
+            }
+        }
+    }
+
+    /** Gesture reports reserved for the next display frame. Main thread only. */
+    public boolean hasPendingScrollInput() { return mFrameInput.size() > 0; }
+
+    /** A stopped gesture must not leave wheel reports waiting behind network writes. Main thread only. */
+    public void cancelPendingScroll() {
+        if (mInputFrameScheduled) {
+            Choreographer.getInstance().removeFrameCallback(mFlushFrameInput);
+            mInputFrameScheduled = false;
+        }
+        mFrameInput.reset();
+        mTransport.cancelPendingScroll();
+    }
+
+    private void writeToTransport(byte[] data, int offset, int count) {
         try {
             mTransport.write(data, offset, count);
         } catch (Exception e) {
@@ -278,29 +346,75 @@ public class TerminalSession extends TerminalOutput {
     @SuppressLint("HandlerLeak")
     class MainThreadHandler extends Handler {
 
-        final byte[] mReceiveBuffer = new byte[64 * 1024];
+        // Network reads are not display frames. Merge their updates, then leave
+        // time for touch handling, Compose layout and drawing on every frame.
+        private static final long PARSE_BUDGET_NANOS = 2_000_000L;
+        private static final int MAX_BYTES_PER_FRAME = 32 * 1024;
+        final byte[] mReceiveBuffer = new byte[1024];
+        private boolean mParseFrameScheduled;
+        private boolean mFramePacing;
+        private Integer mPendingExitCode;
+        private final Choreographer.FrameCallback mParseFrame = this::parseFrame;
+        private final Runnable mParseWithoutVsync = () -> parseFrame(0L);
+
+        private void setFramePacing(boolean enabled) {
+            if (mFramePacing == enabled) return;
+            mFramePacing = enabled;
+            if (mParseFrameScheduled) {
+                Choreographer.getInstance().removeFrameCallback(mParseFrame);
+                removeCallbacks(mParseWithoutVsync);
+                mParseFrameScheduled = false;
+                scheduleParseFrame();
+            }
+        }
 
         @Override
         public void handleMessage(Message msg) {
-            int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
-            if (bytesRead > 0 && mEmulator != null) {
-                mEmulator.append(mReceiveBuffer, bytesRead);
-                notifyScreenUpdate();
+            if (mFinished) return;
+            if (msg.what == MSG_TRANSPORT_FINISHED && mPendingExitCode == null) {
+                mPendingExitCode = (msg.obj instanceof Integer) ? (Integer) msg.obj : 0;
+            }
+            scheduleParseFrame();
+        }
+
+        private void scheduleParseFrame() {
+            if (!mParseFrameScheduled) {
+                mParseFrameScheduled = true;
+                if (mFramePacing) Choreographer.getInstance().postFrameCallback(mParseFrame);
+                else postDelayed(mParseWithoutVsync, 8);
+            }
+        }
+
+        private void parseFrame(long frameTimeNanos) {
+            mParseFrameScheduled = false;
+            long deadline = System.nanoTime() + PARSE_BUDGET_NANOS;
+            int totalRead = 0;
+            if (mEmulator != null) {
+                do {
+                    int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
+                    if (bytesRead <= 0) break;
+                    mEmulator.append(mReceiveBuffer, bytesRead);
+                    totalRead += bytesRead;
+                } while (totalRead < MAX_BYTES_PER_FRAME && System.nanoTime() < deadline);
             }
 
-            if (msg.what == MSG_TRANSPORT_FINISHED) {
-                if (mFinished) return;
+            if (mProcessToTerminalIOQueue.hasData()) {
+                if (totalRead > 0) notifyScreenUpdate();
+                scheduleParseFrame();
+                return;
+            }
+
+            // Clear, then recheck: the read thread can add output at this boundary.
+            mOutputScheduled.set(false);
+            if (mProcessToTerminalIOQueue.hasData() && mOutputScheduled.compareAndSet(false, true)) {
+                scheduleParseFrame();
+            }
+
+            if (mPendingExitCode != null && !mOutputScheduled.get()) {
                 mFinished = true;
-
-                // 刷出队列里剩余的远端字节
-                int extra;
-                while ((extra = mProcessToTerminalIOQueue.read(mReceiveBuffer, false)) > 0 && mEmulator != null) {
-                    mEmulator.append(mReceiveBuffer, extra);
-                }
-
-                int exitCode = (msg.obj instanceof Integer) ? (Integer) msg.obj : 0;
+                flushFrameInput(); // Discard pending input after the remote channel has ended.
                 StatusText text = sessionStatusText != null ? sessionStatusText : statusText;
-                String desc = "\r\n" + text.sessionEnded(exitCode) + "\r\n";
+                String desc = "\r\n" + text.sessionEnded(mPendingExitCode) + "\r\n";
                 byte[] b = desc.getBytes(StandardCharsets.UTF_8);
                 if (mEmulator != null) {
                     mEmulator.append(b, b.length);
@@ -309,6 +423,8 @@ public class TerminalSession extends TerminalOutput {
 
                 mProcessToTerminalIOQueue.close();
                 if (mClient != null) mClient.onSessionFinished(TerminalSession.this);
+            } else if (totalRead > 0) {
+                notifyScreenUpdate();
             }
         }
     }

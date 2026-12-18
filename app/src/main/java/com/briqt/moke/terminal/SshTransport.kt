@@ -13,6 +13,7 @@ import net.schmizz.sshj.connection.channel.direct.SessionChannel
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * SSH 传输（sshj）：
@@ -39,11 +40,16 @@ class SshTransport(
 
     private val appContext = context.applicationContext
 
-    private var ssh: SSHClient? = null
-    private var jump: SSHClient? = null
-    private var sshSession: SessionChannel? = null
-    private var out: OutputStream? = null
+    @Volatile private var ssh: SSHClient? = null
+    @Volatile private var jump: SSHClient? = null
+    @Volatile private var sshSession: SessionChannel? = null
+    @Volatile private var out: OutputStream? = null
+    private val connectionLock = Any()
+    private var latestSize: TerminalSize? = null
     private val writeExec = Executors.newSingleThreadExecutor()
+    private val inputWrites = ScrollWriteQueue({ action -> submitWrite { action.run() } }) { bytes ->
+        try { out?.write(bytes); out?.flush() } catch (_: Exception) {}
+    }
 
     @Volatile private var closed = false
     /** shell / exec 通道已经打开：此后的异常是"中断"，此前的是"连接失败"。 */
@@ -58,6 +64,9 @@ class SshTransport(
     override fun releaseForwardClient() {}
 
     override fun start(session: TerminalSession, columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
+        synchronized(connectionLock) {
+            if (latestSize == null) latestSize = TerminalSize(columns, rows, cellWidthPixels, cellHeightPixels)
+        }
         Thread({
             try {
                 // TOFU 告警等提示直接写进终端画面（这条连接天然有屏幕可写）。
@@ -86,11 +95,26 @@ class SshTransport(
                 // 全程 SSH 层心跳，避免空闲被中间设备/服务器断开。
                 val conn = connector.connect(host, jumpHost, heartbeat = true)
                 val client = conn.client
-                jump = conn.jump
+                val accepted = synchronized(connectionLock) {
+                    if (closed) false else {
+                        ssh = client
+                        jump = conn.jump
+                        true
+                    }
+                }
+                if (!accepted) {
+                    conn.close()
+                    session.onTransportFinished(0)
+                    return@Thread
+                }
                 runCatching { client.connection.keepAlive.keepAliveInterval = 30 }
 
                 val s = client.startSession()
-                s.allocatePTY("xterm-256color", columns, rows, cellWidthPixels, cellHeightPixels, emptyMap())
+                synchronized(connectionLock) {
+                    if (!closed) sshSession = s as? SessionChannel
+                }
+                val size = synchronized(connectionLock) { latestSize!! }
+                s.allocatePTY("xterm-256color", size.columns, size.rows, size.cellWidthPixels, size.cellHeightPixels, emptyMap())
                 // tmux 等专用交互程序必须走 SSH 协议级 exec + PTY。过去先 startShell 再延迟键入，
                 // 会受 shell init、提示符、行编辑器和时序影响，所谓“专用连接”仍可能完全没执行。
                 // 主机配置的启动命令**不加 sh 包装**：Windows OpenSSH 的 exec 走 cmd/powershell，
@@ -98,11 +122,19 @@ class SshTransport(
                 // 由下面的退出码提示如实说明，不假装还在。
                 val channel = if (effectiveStartup == null) s.startShell() else s.exec(effectiveStartup)
 
-                ssh = client
-                sshSession = s as? SessionChannel
-                out = channel.outputStream
-                established = true
-                onEstablished?.invoke()
+                val ready = synchronized(connectionLock) {
+                    if (closed) false else {
+                        out = channel.outputStream
+                        established = true
+                        onEstablished?.invoke()
+                        true
+                    }
+                }
+                if (!ready) {
+                    session.onTransportFinished(0)
+                    return@Thread
+                }
+                sendLatestSize()
                 startLatencyProbe(client)
 
                 val input = channel.inputStream
@@ -155,7 +187,9 @@ class SshTransport(
                 }
                 session.onTransportFinished(exitCode)
             } catch (e: Exception) {
-                if (!established) {
+                if (closed) {
+                    session.onTransportFinished(0)
+                } else if (!established) {
                     // 连不上（DNS / 网络 / 认证 / 主机密钥被拒）：按"连接失败"上报，界面据此给出改配置的出路。
                     session.onTransportConnectFailed(e.message ?: e.javaClass.simpleName)
                 } else {
@@ -164,6 +198,8 @@ class SshTransport(
                     session.processToEmulator(msg, msg.size)
                     session.onTransportFinished(1)
                 }
+            } finally {
+                close()
             }
         }, "moke-ssh-${host.host}").start()
     }
@@ -194,23 +230,43 @@ class SshTransport(
 
     override fun write(data: ByteArray, offset: Int, count: Int) {
         if (closed) return
-        val copy = data.copyOfRange(offset, offset + count)
-        writeExec.execute {
-            try {
-                out?.write(copy)
-                out?.flush()
-            } catch (_: Exception) {
-            }
-        }
+        inputWrites.write(data.copyOfRange(offset, offset + count))
     }
+
+    override fun writeScroll(data: ByteArray, offset: Int, count: Int) {
+        if (!closed) inputWrites.writeScroll(data.copyOfRange(offset, offset + count))
+    }
+
+    override fun cancelPendingScroll() = inputWrites.cancelPendingScroll()
 
     override fun updateSize(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
         // 上报窗口尺寸变化（SSH window-change）——字号调整/旋转/键盘弹收都会触发，
         // 否则远端 PTY 尺寸不变，全屏 TUI（vim/htop/tmux）的底栏/状态行会错位。
+        synchronized(connectionLock) {
+            latestSize = TerminalSize(columns, rows, cellWidthPixels, cellHeightPixels)
+            if (closed || !established) return
+        }
+        sendLatestSize()
+    }
+
+    private fun sendLatestSize() {
+        submitWrite {
+            val current = synchronized(connectionLock) {
+                val channel = sshSession ?: return@submitWrite
+                val size = latestSize ?: return@submitWrite
+                channel to size
+            }
+            val (channel, size) = current
+            runCatching { channel.changeWindowDimensions(size.columns, size.rows, size.cellWidthPixels, size.cellHeightPixels) }
+        }
+    }
+
+    private fun submitWrite(action: () -> Unit) {
         if (closed) return
-        val s = sshSession ?: return
-        writeExec.execute {
-            runCatching { s.changeWindowDimensions(columns, rows, cellWidthPixels, cellHeightPixels) }
+        try {
+            writeExec.execute { if (!closed) action() }
+        } catch (e: RejectedExecutionException) {
+            if (!closed) throw e
         }
     }
 
@@ -240,12 +296,25 @@ class SshTransport(
     }
 
     override fun close() {
-        closed = true
-        writeExec.execute {
-            runCatching { sshSession?.close() }
-            runCatching { ssh?.disconnect() }
-            runCatching { jump?.disconnect() }
+        val clients = synchronized(connectionLock) {
+            if (closed) return
+            closed = true
+            val clients = ssh to jump
+            ssh = null
+            jump = null
+            sshSession = null
+            out = null
+            clients
         }
-        writeExec.shutdown()
+        writeExec.shutdownNow()
+        if (clients.first == null && clients.second == null) return
+        // A dead route can block a write indefinitely. Closing its socket must
+        // run independently of the writer so reconnect can release the old PTY client.
+        Thread({
+            for (client in listOfNotNull(clients.first, clients.second)) {
+                runCatching { client.socket?.close() }
+                runCatching { client.disconnect() }
+            }
+        }, "moke-ssh-close-${host.host}").start()
     }
 }

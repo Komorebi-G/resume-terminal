@@ -4,6 +4,9 @@
 # User-local Linux installer. No sudo, shell profile edits or SSH/network changes.
 set -eu
 umask 077
+unset PYTHONHOME PYTHONPATH VIRTUAL_ENV ZMX_SESSION
+PATH=/usr/bin:/bin:/usr/local/bin:${PATH:-}
+export PATH
 companion_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fail() {
     printf '__RESUME_INSTALL_ERROR__:%s\n%s\n' "$1" "$2" >&2
@@ -15,16 +18,19 @@ case "$(uname -m)" in
     aarch64|arm64) arch=aarch64; checksum=943eb44c812333fd450da12097521afd3339436e86f8c2ac618b905c4c9ece68 ;;
     *) fail architecture 'Automatic setup supports Linux x86_64 and aarch64. Install zmx manually for other architectures.' ;;
 esac
-for tool in mkdir mktemp rm chmod mv cp grep cat; do
+for tool in mkdir mktemp rm chmod mv cp grep cat dirname python3; do
     command -v "$tool" >/dev/null 2>&1 || fail dependency "Missing command: $tool"
 done
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' ||
+    fail dependency 'Python 3.8 or later is required.'
 [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] || fail write 'The SSH account needs a writable home directory.'
 bin_dir="$HOME/.local/bin"
 managed_dir="$HOME/.local/share/resume-terminal/bin"
 state_dir="$HOME/.local/state/resume-terminal/zmx"
 wrapper="$bin_dir/remote-work"
 if [ -e "$wrapper" ] || [ -L "$wrapper" ]; then
-    [ ! -L "$wrapper" ] && grep -Fq '.local/state/resume-terminal/zmx' "$wrapper" ||
+    [ -f "$wrapper" ] && [ ! -L "$wrapper" ] && { grep -Fq '.local/state/resume-terminal/zmx' "$wrapper" ||
+        grep -Fq 'RESUME_SINGLE_DEVICE_V1' "$wrapper"; } ||
         fail conflict 'An unrelated ~/.local/bin/remote-work already exists. Rename it or install the companion manually.'
 fi
 zmx_bin="$managed_dir/zmx"

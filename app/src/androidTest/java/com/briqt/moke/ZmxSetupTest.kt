@@ -31,6 +31,7 @@ class ZmxSetupTest {
     private val writes = AtomicInteger()
     private val gate = CountDownLatch(1)
     @Volatile private var result = "__MOKE_ZMX_RC__:0\nInstalled"
+    @Volatile private var ready = true
     @Volatile private var blocking = false
     private lateinit var vm: MokeViewModel
     private lateinit var ts: TermSession
@@ -43,8 +44,13 @@ class ZmxSetupTest {
             override fun write(data: ByteArray, offset: Int, count: Int) { writes.incrementAndGet() }
             override fun updateSize(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {}
             override fun close() {}
-            override fun exec(command: String): String = "__MOKE_ZMX__:ready\n"
+            override fun exec(command: String): String = if (ready)
+                "__MOKE_ZMX__:exclusive\n__MOKE_ZMX_TITLES__:ready\n" else "Welcome\n__MOKE_ZMX__:missing\n"
             override fun exec(command: String, timeoutMillis: Long): String {
+                if (command.contains("__RESUME_HOST_V1__")) {
+                    assertEquals(6_000L, timeoutMillis)
+                    return "Welcome\n__RESUME_HOST_V1__|Linux|aarch64|missing|download|conflict|no|python,conflict,curl"
+                }
                 assertEquals(120_000L, timeoutMillis)
                 assertTrue(command.contains("__RESUME_INSTALL_SCRIPT_END__"))
                 assertTrue(command.contains("https://zmx.sh/a/zmx-0.8.1-linux-"))
@@ -120,6 +126,37 @@ class ZmxSetupTest {
         assertNull(ts.zmxState.value.message)
         assertEquals(2, calls.get())
         assertEquals(0, writes.get())
+    }
+
+    @Test fun oldCompanionOffersAnUpdateBeforeOpeningPersistentTerminals() {
+        showPanel()
+        compose.runOnIdle {
+            ts.zmxState.value = ZmxUiState(phase = ZmxPhase.READY, exclusiveReady = false)
+        }
+        compose.onNodeWithText(context.getString(R.string.zmx_update)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.zmx_new)).assertIsNotEnabled()
+        screenshot("setup-update.png")
+        compose.onNodeWithText(context.getString(R.string.zmx_update)).performClick()
+        compose.waitUntil(5_000) { ts.zmxState.value.exclusiveReady }
+        compose.onNodeWithText(context.getString(R.string.zmx_new)).assertIsEnabled()
+        assertEquals(1, calls.get())
+        assertEquals(0, writes.get())
+    }
+
+    @Test fun readOnlyHostCheckExplainsBlockersAndKeepsTheCurrentShell() {
+        showPanel()
+        ready = false
+        vm.refreshZmx(ts)
+        compose.waitUntil(10_000) { ts.zmxState.value.check?.blocked == true }
+        compose.onNodeWithText(context.getString(R.string.zmx_install_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.zmx_host_python)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.zmx_install)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.zmx_keep_plain_shell)).assertIsDisplayed()
+        screenshot("setup-blocked.png")
+        vm.installZmx(ts)
+        assertEquals(0, calls.get())
+        assertEquals(0, writes.get())
+        assertTrue(ts.alive.value)
     }
 
     @Test fun disconnectedShellCannotStartSetup() {

@@ -73,4 +73,16 @@ class RemotePathTest {
         assertEquals("/data/报告 (1).pdf", RemotePath.join("/data", "报告 (1).pdf"))
         assertEquals("'/data/a\nb'", RemotePath.shellQuote("/data/a\nb"))
     }
+
+    @Test
+    fun `上传显示名不能把目标移出选中目录`() {
+        for (name in listOf("../../.ssh/authorized_keys", "/etc/authorized_keys")) {
+            assertEquals("/chosen/authorized_keys", RemotePath.join("/chosen", RemotePath.uploadName(name)))
+        }
+        assertEquals("报告.txt", RemotePath.uploadName("报告.txt"))
+        assertEquals("ab", RemotePath.uploadName("a\u0000b"))
+        for (name in listOf("", ".", "..", "../../")) {
+            assertEquals("/chosen/file", RemotePath.join("/chosen", RemotePath.uploadName(name)))
+        }
+    }
 }

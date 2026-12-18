@@ -31,6 +31,7 @@ class TerminalController(
     /** 有终端输出/屏幕更新时回调（供上层刷新会话"最后活动时间"）。 */
     var onActivity: (() -> Unit)? = null
     var onZmxFallback: (() -> Unit)? = null
+    var onZmxNotice: ((ZmxNotice) -> Unit)? = null
 
     private val appContext = context.applicationContext
     private val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -60,7 +61,10 @@ class TerminalController(
     // ---------- TerminalSessionClient ----------
     override fun onTextChanged(changedSession: TerminalSession) { onActivity?.invoke(); view?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession) {
-        if (changedSession.title == Zmx.FALLBACK_TITLE) {
+        val notice = Zmx.parseNotice(changedSession.title)
+        if (notice != null) {
+            onZmxNotice?.invoke(notice)
+        } else if (changedSession.title == Zmx.FALLBACK_TITLE) {
             onZmxFallback?.invoke()
             onTitle(appContext.localized(R.string.zmx_temporary_title))
         } else onTitle(changedSession.title)
@@ -121,8 +125,8 @@ class TerminalController(
     var onLinkTapped: ((String) -> Unit)? = null
 
     /**
-     * 单击：点中链接就交给 [onLinkTapped]，否则照旧弹键盘。远端开了鼠标跟踪时，
-     * TerminalView 在 onUp 里就把点击转给了远端程序，根本走不到这里——不会抢程序的点击。
+     * 手指单击唤起键盘；普通终端中的链接交给 [onLinkTapped]。
+     * 鼠标跟踪时点击仍交给远端，同时允许手指唤起键盘，不弹本地链接操作条。
      */
     override fun onSingleTapUp(e: MotionEvent?) {
         val url = e?.let { linkAt(it) }
@@ -133,6 +137,7 @@ class TerminalController(
     private fun linkAt(e: MotionEvent): String? {
         val v = view ?: return null
         val emulator = v.mEmulator ?: return null
+        if (emulator.isMouseTrackingActive) return null
         val (column, row) = v.getColumnAndRow(e, true).let { it[0] to it[1] }
         return runCatching { TerminalLinks.urlAt(emulator, column, row) }.getOrNull()
     }

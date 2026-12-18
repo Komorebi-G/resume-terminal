@@ -33,6 +33,12 @@ public interface TerminalTransport {
     /** 用户输入字节 -> 远端。 */
     void write(byte[] data, int offset, int count);
 
+    /** Gesture reports may be coalesced while blocked and cancelled when the gesture stops. */
+    default void writeScroll(byte[] data, int offset, int count) { write(data, offset, count); }
+
+    /** Cancel only unsent gesture reports; ordinary terminal input must remain ordered. */
+    default void cancelPendingScroll() {}
+
     /** 终端尺寸变化 -> 通知远端（SSH window-change / mosh resize）。 */
     void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels);
 

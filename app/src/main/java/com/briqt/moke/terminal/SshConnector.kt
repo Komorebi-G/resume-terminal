@@ -41,6 +41,8 @@ class SshConnector(
     fun newClient(heartbeat: Boolean = false, awaitsTrust: Boolean = false): SSHClient {
         val config = DefaultConfig().apply {
             if (heartbeat) keepAliveProvider = KeepAliveProvider.HEARTBEAT
+            SshEd25519.configure(this)
+            boundSshHostKeys(this)
         }
         return SSHClient(config).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -65,9 +67,9 @@ class SshConnector(
         try {
             if (jumpHost != null) {
                 val j = newClient(heartbeat, awaitsTrust(jumpHost))
+                jump = j
                 j.connect(jumpHost.host, jumpHost.port)
                 authenticate(j, jumpHost)
-                jump = j
                 client.connectVia(j.newDirectConnection(host.host, host.port))
             } else {
                 client.connect(host.host, host.port)
@@ -124,7 +126,11 @@ class SshConnector(
     /** 一次连接的全部句柄。[close] 幂等，顺序固定为先目标后跳板。 */
     class Connected(val client: SSHClient, val jump: SSHClient?) {
         fun close() {
+            // Wake blocked channel reads/writes even when a dead route cannot
+            // carry a graceful disconnect packet.
+            runCatching { client.socket?.close() }
             runCatching { client.disconnect() }
+            runCatching { jump?.socket?.close() }
             runCatching { jump?.disconnect() }
         }
     }

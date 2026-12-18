@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.Trace;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -32,7 +33,7 @@ import android.view.autofill.AutofillValue;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
-import android.widget.Scroller;
+import android.widget.OverScroller;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -57,6 +58,29 @@ public final class TerminalView extends View {
 
     public TerminalViewClient mClient;
 
+    // Wait for a known IME/editor endpoint before changing the grid. Alternate-screen
+    // TUIs may wait through the real IME animation; the Android viewport keeps moving.
+    private boolean mImeAnimationRunning;
+    private int mViewportHeight;
+    private final Runnable mApplyPendingSize = this::updateSize;
+
+    /** Final grid viewport height, independent of the animated Android View's visible height. */
+    public void setMokeViewportHeight(int height) {
+        if (mViewportHeight == height) return;
+        mViewportHeight = height;
+        removeCallbacks(mApplyPendingSize);
+        post(mApplyPendingSize);
+        invalidate();
+    }
+
+    /** Compose owns IME insets and consumes native animation callbacks before this View. */
+    public void setMokeImeAnimationRunning(boolean running) {
+        if (mImeAnimationRunning == running) return;
+        mImeAnimationRunning = running;
+        removeCallbacks(mApplyPendingSize);
+        if (!running) post(mApplyPendingSize);
+    }
+
     private TextSelectionCursorController mTextSelectionCursorController;
 
     private Handler mTerminalCursorBlinkerHandler;
@@ -78,10 +102,31 @@ public final class TerminalView extends View {
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
 
-    final Scroller mScroller;
+    final OverScroller mScroller;
+    private Runnable mFlingRunnable;
+
+    /** Fractional position within mTopRow, in pixels; remote wheel reports still use whole rows. */
+    float mScrollOffsetPixels;
 
     /** What was left in from scrolling movement. */
     float mScrollRemainder;
+
+    private static final int REMOTE_SCROLL_BATCH_ROWS = 3;
+    private static final int REMOTE_SCROLL_IN_FLIGHT_ROWS = 9;
+    private static final long REMOTE_SCROLL_RETRY_MS = 500;
+    private static final long REMOTE_SCROLL_IDLE_MS = 120;
+    /** SSH round-trip time; -1 means unknown. TUI repaint time is not network latency. */
+    public int mokeRemoteLatencyMillis = -1;
+    private int mPendingRemoteRows, mPendingRemoteAction, mRemoteScrollColumn, mRemoteScrollRow;
+    private boolean mRemoteScrollWaiting;
+    private int mRemoteScrollResponseMillis = -1, mUnknownRemoteBurstRemaining = 2;
+    private int mRemoteScrollOutstandingRows, mRemoteScrollFrameRows;
+    private long mRemoteScrollSentAt;
+    private final Runnable mRemoteScrollRetry = () -> {
+        mRemoteScrollWaiting = false;
+        flushRemoteScroll();
+    };
+    private final Runnable mRemoteScrollIdle = this::cancelRemoteScroll;
 
     /** If non-zero, this is the last unicode code point received if that was a combining character. */
     int mCombiningAccent;
@@ -138,20 +183,10 @@ public final class TerminalView extends View {
         super(context, attributes);
         mGestureRecognizer = new GestureAndScaleRecognizer(context, new GestureAndScaleRecognizer.Listener() {
 
-            boolean scrolledWithFinger;
-
             @Override
-            public boolean onUp(MotionEvent event) {
+            public void onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
-                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
-                    // Quick event processing when mouse tracking is active - do not wait for check of double tapping
-                    // for zooming.
-                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
-                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, false);
-                    return true;
-                }
-                scrolledWithFinger = false;
-                return false;
+                cancelRemoteScroll();
             }
 
             @Override
@@ -161,6 +196,13 @@ public final class TerminalView extends View {
                 if (isSelectingText()) {
                     stopTextSelectionMode();
                     return true;
+                }
+                if (mEmulator.isMouseTrackingActive()) {
+                    // Physical mouse events are already sent in onTouchEvent(). A
+                    // finger tap also opens the local keyboard for direct input.
+                    if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return true;
+                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
+                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, false);
                 }
                 requestFocus();
                 mClient.onSingleTapUp(event);
@@ -176,8 +218,9 @@ public final class TerminalView extends View {
                     // since we cannot just start sending these events without a starting press event,
                     // which we do not do for touch input, only mouse in onTouchEvent().
                     sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
+                } else if (scrollAction() == MokeScroll.ACTION_LOCAL) {
+                    doScrollPixels(distanceY);
                 } else {
-                    scrolledWithFinger = true;
                     distanceY += mScrollRemainder;
                     int deltaRows = (int) (distanceY / mRenderer.mFontLineSpacing);
                     mScrollRemainder = distanceY - deltaRows * mRenderer.mFontLineSpacing;
@@ -200,50 +243,53 @@ public final class TerminalView extends View {
                 // Do not start scrolling until last fling has been taken care of:
                 if (!mScroller.isFinished()) return true;
 
-                final boolean mouseTrackingAtStartOfFling = mEmulator.isMouseTrackingActive();
-                float SCALE = 0.25f;
-                if (mouseTrackingAtStartOfFling) {
-                    mScroller.fling(0, 0, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.mRows / 2, mEmulator.mRows / 2);
-                } else {
-                    mScroller.fling(0, mTopRow, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.getScreen().getActiveTranscriptRows(), 0);
-                }
-
-                post(new Runnable() {
-                    private int mLastY = 0;
+                final int action = scrollAction();
+                // Local history is immediate. Remote inertia would keep sending input after release,
+                // then play it back much later on a slow connection.
+                if (action != MokeScroll.ACTION_LOCAL) return true;
+                final int startY = Math.round(mTopRow * mRenderer.mFontLineSpacing + mScrollOffsetPixels);
+                mScroller.fling(0, startY, 0, -(int) velocityY, 0, 0,
+                    -mEmulator.getScreen().getActiveTranscriptRows() * mRenderer.mFontLineSpacing, 0);
+                mFlingRunnable = new Runnable() {
+                    private int mLastY = startY;
 
                     @Override
                     public void run() {
-                        if (mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()) {
-                            mScroller.abortAnimation();
+                        if (mEmulator == null || action != scrollAction()) {
+                            stopFling();
                             return;
                         }
-                        if (mScroller.isFinished()) return;
-                        boolean more = mScroller.computeScrollOffset();
+                        if (!mScroller.computeScrollOffset()) {
+                            stopFling();
+                            return;
+                        }
                         int newY = mScroller.getCurrY();
-                        int diff = mouseTrackingAtStartOfFling ? (newY - mLastY) : (newY - mTopRow);
-                        doScroll(e2, diff);
+                        int diff = newY - mLastY;
+                        // Incremental distance keeps an arriving output row from undoing the fling.
+                        doScrollPixels(diff);
                         mLastY = newY;
-                        if (more) post(this);
+                        postOnAnimation(this);
                     }
-                });
+                };
+                postOnAnimation(mFlingRunnable);
 
                 return true;
             }
 
             @Override
             public boolean onDown(float x, float y) {
+                // A new touch takes control immediately, including reversing a fling.
+                stopFling();
+                cancelRemoteScroll();
+                // A completed previous gesture may retry a healthy burst; old outstanding
+                // reports keep their measured slow response until their repaints arrive.
+                if (mRemoteScrollOutstandingRows == 0) mRemoteScrollResponseMillis = -1;
                 // Why is true not returned here?
                 // https://developer.android.com/training/gestures/detector.html#detect-a-subset-of-supported-gestures
                 // Although setting this to true still does not solve the following errors when long pressing in terminal view text area
                 // ViewDragHelper: Ignoring pointerId=0 because ACTION_DOWN was not received for this pointer before ACTION_MOVE
                 // Commenting out the call to mGestureDetector.onTouchEvent(event) in GestureAndScaleRecognizer#onTouchEvent() removes
                 // the error logging, so issue is related to GestureDetector
-                return false;
-            }
-
-            @Override
-            public boolean onDoubleTap(MotionEvent event) {
-                // Do not treat is as a single confirmed tap - it may be followed by zoom.
                 return false;
             }
 
@@ -257,7 +303,7 @@ public final class TerminalView extends View {
                 }
             }
         });
-        mScroller = new Scroller(context);
+        mScroller = new OverScroller(context);
         AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         mAccessibilityEnabled = am.isEnabled();
     }
@@ -290,13 +336,20 @@ public final class TerminalView extends View {
      */
     public boolean attachSession(TerminalSession session) {
         if (session == mTermSession) return false;
+        stopFling();
+        resetRemoteScroll();
+        mRemoteScrollResponseMillis = -1;
+        mRemoteScrollOutstandingRows = 0;
+        mRemoteScrollFrameRows = 0;
         mTopRow = 0;
+        mScrollOffsetPixels = 0f;
 
         mTermSession = session;
         mEmulator = null;
         mCombiningAccent = 0;
 
         updateSize();
+        updateOutputFramePacing();
 
         // Wait with enabling the scrollbar until we have a terminal to get scroll position from.
         setVerticalScrollBarEnabled(true);
@@ -465,17 +518,18 @@ public final class TerminalView extends View {
 
     @Override
     protected int computeVerticalScrollRange() {
-        return mEmulator == null ? 1 : mEmulator.getScreen().getActiveRows();
+        return mEmulator == null ? 1 : mEmulator.getScreen().getActiveRows() * mRenderer.mFontLineSpacing;
     }
 
     @Override
     protected int computeVerticalScrollExtent() {
-        return mEmulator == null ? 1 : mEmulator.mRows;
+        return mEmulator == null ? 1 : mEmulator.mRows * mRenderer.mFontLineSpacing;
     }
 
     @Override
     protected int computeVerticalScrollOffset() {
-        return mEmulator == null ? 1 : mEmulator.getScreen().getActiveRows() + mTopRow - mEmulator.mRows;
+        return mEmulator == null ? 1 : Math.round(
+            (mEmulator.getScreen().getActiveTranscriptRows() + mTopRow) * mRenderer.mFontLineSpacing + mScrollOffsetPixels);
     }
 
     public void onScreenUpdated() {
@@ -484,6 +538,21 @@ public final class TerminalView extends View {
 
     public void onScreenUpdated(boolean skipScrolling) {
         if (mEmulator == null) return;
+
+        // Slow/unknown routes follow repaints. Healthy routes also advance on a short timer,
+        // because TUIs can intentionally skip repaints while receiving wheel input.
+        if (mRemoteScrollOutstandingRows > 0) {
+            long responseMillis = android.os.SystemClock.uptimeMillis() - mRemoteScrollSentAt;
+            mRemoteScrollResponseMillis = Math.max(mRemoteScrollResponseMillis,
+                (int) Math.min(Integer.MAX_VALUE, responseMillis));
+            // A slow/late repaint can include older reports. Release only a small batch,
+            // rather than treating that repaint as acknowledgement of the entire backlog.
+            mRemoteScrollOutstandingRows = healthyRemoteScroll() ? 0 :
+                Math.max(0, mRemoteScrollOutstandingRows - REMOTE_SCROLL_BATCH_ROWS);
+            removeCallbacks(mRemoteScrollRetry);
+            mRemoteScrollWaiting = false;
+            flushRemoteScroll();
+        }
 
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
         if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
@@ -509,6 +578,13 @@ public final class TerminalView extends View {
             }
         }
 
+        if (!isSelectingText() && !mEmulator.isAutoScrollDisabled() && mTopRow < 0) {
+            // Keep the same received text in view while new output arrives.
+            // Typing and the explicit jump-to-bottom action resume live output.
+            mTopRow = Math.max(-rowsInHistory, mTopRow - mEmulator.getScrollCounter());
+            skipScrolling = true;
+        }
+
         if (!skipScrolling && mTopRow != 0) {
             // Scroll down if not already there.
             if (mTopRow < -3) {
@@ -521,6 +597,7 @@ public final class TerminalView extends View {
         }
 
         mEmulator.clearScrollCounter();
+        if (mTopRow == 0) mScrollOffsetPixels = 0f;
 
         invalidate();
         if (mAccessibilityEnabled) setContentDescription(getText());
@@ -544,11 +621,15 @@ public final class TerminalView extends View {
     private float mLetterSpacingEm = 0f;
 
     public void setTextSize(int textSize) {
+        stopFling();
+        mScrollOffsetPixels = 0f;
         mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface, mLineSpacingMul, mLetterSpacingEm);
         updateSize();
     }
 
     public void setTypeface(Typeface newTypeface) {
+        stopFling();
+        mScrollOffsetPixels = 0f;
         mRenderer = new TerminalRenderer(mRenderer.mTextSize, newTypeface, mLineSpacingMul, mLetterSpacingEm);
         updateSize();
         invalidate();
@@ -556,6 +637,8 @@ public final class TerminalView extends View {
 
     /** moke 扩展：设置行距倍数与字间距（em），重建渲染器并重算行列。 */
     public void setFontSpacing(float lineSpacingMul, float letterSpacingEm) {
+        stopFling();
+        mScrollOffsetPixels = 0f;
         mLineSpacingMul = lineSpacingMul;
         mLetterSpacingEm = letterSpacingEm;
         if (mRenderer != null) {
@@ -588,10 +671,11 @@ public final class TerminalView extends View {
      */
     public int[] getColumnAndRow(MotionEvent event, boolean relativeToScroll) {
         int column = (int) (event.getX() / mRenderer.mFontWidth);
-        int row = (int) ((event.getY() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
-        if (relativeToScroll) {
-            row += mTopRow;
-        }
+        float renderPixels = getRenderPixelPosition();
+        float inputPixels = relativeToScroll ? renderPixels : renderPixels -
+            (mTopRow * mRenderer.mFontLineSpacing + mScrollOffsetPixels);
+        int row = (int) Math.floor((event.getY() - mRenderer.mFontLineSpacingAndAscent + inputPixels)
+            / mRenderer.mFontLineSpacing);
         return new int[] { column, row };
     }
 
@@ -643,23 +727,28 @@ public final class TerminalView extends View {
     public java.util.function.IntConsumer mokeOnTopRowChanged;
 
     private int mokeNotifiedTopRow = 0;
+    private boolean mokeTopRowNotificationPosted;
+    private final Runnable mokeNotifyTopRowRunnable = () -> {
+        mokeTopRowNotificationPosted = false;
+        if (mokeOnTopRowChanged != null && mTopRow != mokeNotifiedTopRow) {
+            mokeNotifiedTopRow = mTopRow;
+            mokeOnTopRowChanged.accept(mTopRow);
+        }
+    };
 
     private void mokeNotifyTopRow() {
-        if (mokeOnTopRowChanged == null || mTopRow == mokeNotifiedTopRow) return;
-        final int row = mTopRow;
-        mokeNotifiedTopRow = row;
-        post(new Runnable() {
-            @Override
-            public void run() {
-                if (mokeOnTopRowChanged != null) mokeOnTopRowChanged.accept(row);
-            }
-        });
+        if (mokeOnTopRowChanged == null || mTopRow == mokeNotifiedTopRow || mokeTopRowNotificationPosted) return;
+        mokeTopRowNotificationPosted = true;
+        post(mokeNotifyTopRowRunnable);
     }
 
     /** moke: 跳回最新输出（等价于把滚屏位置归零）。 */
     public void mokeScrollToBottom() {
+        resetRemoteScroll();
         if (mTopRow == 0) return;
+        stopFling();
         mTopRow = 0;
+        mScrollOffsetPixels = 0f;
         invalidate();
     }
 
@@ -675,34 +764,144 @@ public final class TerminalView extends View {
      * 本地历史，否则在 shell 提示符上滑动会翻命令历史（方向键）或把 {@code \033[M…} 打进
      * 命令行（滚轮），而那里恰恰有真正可滚的 scrollback。
      */
-    void doScroll(MotionEvent event, int rowsDown) {
-        boolean up = rowsDown < 0;
-        int amount = Math.abs(rowsDown);
-        for (int i = 0; i < amount; i++) {
-            int action = MokeScroll.decide(
-                mokeScrollMode,
-                mEmulator.isAlternateBufferActive(),
-                mEmulator.isMouseTrackingActive(),
-                mokeMoshSession,
-                mEmulator.isBracketedPasteMode()
-            );
-            switch (action) {
-                case MokeScroll.ACTION_ARROWS:
-                    handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
-                    break;
-                case MokeScroll.ACTION_WHEEL:
-                    sendMouseEventCode(event, up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON, true);
-                    break;
-                case MokeScroll.ACTION_NONE:
-                    mokeNotifyScrollUnavailable();
-                    return;
-                case MokeScroll.ACTION_LOCAL:
-                default:
-                    mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
-                    if (!awakenScrollBars()) invalidate();
-                    break;
-            }
+    private int scrollAction() {
+        return MokeScroll.decide(
+            mokeScrollMode,
+            mEmulator.isAlternateBufferActive(),
+            mEmulator.isMouseTrackingActive(),
+            mokeMoshSession,
+            mEmulator.isBracketedPasteMode()
+        );
+    }
+
+    /** Move locally without waiting for a full text row or a remote repaint. */
+    void doScrollPixels(float distanceY) {
+        float spacing = mRenderer.mFontLineSpacing;
+        float position = Math.min(0f, Math.max(-mEmulator.getScreen().getActiveTranscriptRows() * spacing,
+            Math.min(0f, getRenderPixelPosition()) + distanceY));
+        int nextRow = (int) Math.floor(position / spacing);
+        float offset = position - nextRow * spacing;
+        if (nextRow != mTopRow || offset != mScrollOffsetPixels) {
+            mTopRow = nextRow;
+            mScrollOffsetPixels = offset;
+            if (!awakenScrollBars()) postInvalidateOnAnimation();
         }
+    }
+
+    void doScroll(MotionEvent event, int rowsDown) {
+        if (rowsDown == 0) return;
+        int action = scrollAction();
+        if (action == MokeScroll.ACTION_LOCAL) {
+            doScrollPixels(rowsDown * (float) mRenderer.mFontLineSpacing);
+            return;
+        }
+        if (action == MokeScroll.ACTION_NONE) {
+            mokeNotifyScrollUnavailable();
+            return;
+        }
+        if (mPendingRemoteAction != action || Integer.signum(mPendingRemoteRows) != Integer.signum(rowsDown))
+            mPendingRemoteRows = 0;
+        mPendingRemoteAction = action;
+        int pendingLimit = healthyRemoteScroll() ? Math.max(REMOTE_SCROLL_BATCH_ROWS * 2, mEmulator.mRows)
+            : REMOTE_SCROLL_BATCH_ROWS * 2;
+        mPendingRemoteRows = Math.max(-pendingLimit, Math.min(pendingLimit, mPendingRemoteRows + rowsDown));
+        int[] position = getColumnAndRow(event, false);
+        if (mMouseStartDownTime != event.getDownTime()) {
+            mMouseStartDownTime = event.getDownTime();
+            mMouseScrollStartX = position[0] + 1;
+            mMouseScrollStartY = position[1] + 1;
+        }
+        mRemoteScrollColumn = mMouseScrollStartX;
+        mRemoteScrollRow = mMouseScrollStartY;
+        removeCallbacks(mRemoteScrollIdle);
+        postDelayed(mRemoteScrollIdle, REMOTE_SCROLL_IDLE_MS);
+        flushRemoteScroll();
+    }
+
+    private void flushRemoteScroll() {
+        if (mRemoteScrollWaiting || mPendingRemoteRows == 0 || mEmulator == null) return;
+        final int action = mPendingRemoteAction;
+        if (action != scrollAction()) {
+            cancelRemoteScroll();
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        long retirementMillis = Math.max(1_000L, Math.max(0L, mRemoteScrollResponseMillis) * 2L);
+        long outstandingAge = now - mRemoteScrollSentAt;
+        // A TUI may consume several reports but return one combined screen. There is no
+        // per-report acknowledgement, so retire that old window after a bounded wait.
+        // Only movement that is still active can use the released budget.
+        if (mRemoteScrollOutstandingRows > 0 && outstandingAge >= retirementMillis)
+            mRemoteScrollOutstandingRows = 0;
+        final boolean up = mPendingRemoteRows < 0;
+        int observedLatency = Math.max(mokeRemoteLatencyMillis, mRemoteScrollResponseMillis);
+        int inFlightLimit = observedLatency < 0 || healthyRemoteScroll() ? REMOTE_SCROLL_IN_FLIGHT_ROWS
+            : REMOTE_SCROLL_BATCH_ROWS;
+        final int amount = Math.min(inFlightLimit - mRemoteScrollOutstandingRows,
+            Math.min(REMOTE_SCROLL_BATCH_ROWS, Math.abs(mPendingRemoteRows)));
+        if (amount <= 0) {
+            mRemoteScrollWaiting = true;
+            postDelayed(mRemoteScrollRetry, Math.max(1L, retirementMillis - outstandingAge));
+            return;
+        }
+        final int column = mRemoteScrollColumn, row = mRemoteScrollRow;
+        mPendingRemoteRows -= up ? -amount : amount;
+        mRemoteScrollWaiting = true;
+        // Measure from the first unanswered batch, not the latest batch that happened to
+        // precede an old incoming screen. Fast SSH keepalives do not imply a fast TUI.
+        if (mRemoteScrollOutstandingRows == 0) mRemoteScrollSentAt = now;
+        mRemoteScrollOutstandingRows += amount;
+        if (!mTermSession.hasPendingScrollInput()) mRemoteScrollFrameRows = 0;
+        mRemoteScrollFrameRows += amount;
+        if (mUnknownRemoteBurstRemaining > 0) mUnknownRemoteBurstRemaining--;
+        // A healthy route can follow the hand even when the TUI postpones drawing. Keep weak
+        // routes bounded until their repaint arrives, including at the first/last scroll row.
+        int latencyMillis = Math.max(mokeRemoteLatencyMillis, mRemoteScrollResponseMillis);
+        long retryMillis = healthyRemoteScroll() ? Math.max(16, Math.min(48, latencyMillis))
+            : mokeRemoteLatencyMillis < 0 && mRemoteScrollResponseMillis < 0 && mUnknownRemoteBurstRemaining > 0
+                ? 32 : REMOTE_SCROLL_RETRY_MS;
+        postDelayed(mRemoteScrollRetry, retryMillis);
+        mTermSession.writeInputOnNextFrame(() -> {
+            for (int i = 0; i < amount; i++) {
+                if (action == MokeScroll.ACTION_ARROWS) {
+                    String code = KeyHandler.getCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN,
+                        0, mEmulator.isCursorKeysApplicationMode(), mEmulator.isKeypadApplicationMode());
+                    if (code != null) mTermSession.write(code);
+                } else {
+                    mEmulator.sendMouseEvent(up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON,
+                        column, row, true);
+                }
+            }
+        });
+    }
+
+    private void cancelRemoteScroll() {
+        mPendingRemoteRows = 0;
+        mUnknownRemoteBurstRemaining = 2;
+        if (mTermSession != null && mTermSession.hasPendingScrollInput())
+            mRemoteScrollOutstandingRows = Math.max(0, mRemoteScrollOutstandingRows - mRemoteScrollFrameRows);
+        mRemoteScrollFrameRows = 0;
+        removeCallbacks(mRemoteScrollIdle);
+        removeCallbacks(mRemoteScrollRetry);
+        mRemoteScrollWaiting = false;
+        if (mTermSession != null) mTermSession.cancelPendingScroll();
+    }
+
+    private boolean healthyRemoteScroll() {
+        int latencyMillis = Math.max(mokeRemoteLatencyMillis, mRemoteScrollResponseMillis);
+        return latencyMillis >= 0 && latencyMillis <= 120;
+    }
+
+    private void resetRemoteScroll() {
+        cancelRemoteScroll();
+        removeCallbacks(mRemoteScrollRetry);
+        mRemoteScrollWaiting = false;
+    }
+
+    private void stopFling() {
+        if (mScroller != null) mScroller.abortAnimation();
+        if (mFlingRunnable != null) removeCallbacks(mFlingRunnable);
+        mFlingRunnable = null;
     }
 
     /** Overriding {@link View#onGenericMotionEvent(MotionEvent)}. */
@@ -723,6 +922,11 @@ public final class TerminalView extends View {
     public boolean onTouchEvent(MotionEvent event) {
         if (mEmulator == null) return true;
         final int action = event.getAction();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            stopFling();
+            cancelRemoteScroll();
+            mScrollRemainder = 0f;
+        }
 
         if (isSelectingText()) {
             updateFloatingToolbarVisibility(event);
@@ -910,6 +1114,7 @@ public final class TerminalView extends View {
         } else if (event.isSystem() && (!mClient.shouldBackButtonBeMappedToEscape() || keyCode != KeyEvent.KEYCODE_BACK)) {
             return super.onKeyDown(keyCode, event);
         } else if (event.getAction() == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+            mokeScrollToBottom();
             mTermSession.write(event.getCharacters());
             return true;
         } else if (keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH) {
@@ -1004,6 +1209,7 @@ public final class TerminalView extends View {
         }
 
         if (isSelectingText()) stopTextSelectionMode(true);
+        mokeScrollToBottom();
 
         if (controlDown) {
             if (codePoint >= 'a' && codePoint <= 'z') {
@@ -1065,6 +1271,7 @@ public final class TerminalView extends View {
         TerminalEmulator term = mTermSession.getEmulator();
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
+        mokeScrollToBottom();
         mTermSession.write(code);
         return true;
     }
@@ -1129,25 +1336,43 @@ public final class TerminalView extends View {
     /** Check if the terminal size in rows and columns should be updated. */
     public void updateSize() {
         int viewWidth = getWidth();
-        int viewHeight = getHeight();
+        int viewHeight = mViewportHeight > 0 ? mViewportHeight : getHeight();
         if (viewWidth == 0 || viewHeight == 0 || mTermSession == null) return;
 
         // Set to 80 and 24 if you want to enable vttest.
         int newColumns = Math.max(4, (int) (viewWidth / mRenderer.mFontWidth));
         int newRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
 
+        // Initial attachment and column changes (rotation/font changes) remain immediate.
+        if (mEmulator != null && newColumns == mEmulator.mColumns && mImeAnimationRunning) return;
+
         if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)) {
-            mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
-            mEmulator = mTermSession.getEmulator();
-            mClient.onEmulatorSet();
+            Trace.beginSection("Terminal:resize");
+            try {
+                // Pointer rows and fractional drag distance belong to the previous grid. In
+                // a TUI a stale row can address its composer/status area after a keyboard resize.
+                resetRemoteScroll();
+                mMouseStartDownTime = -1;
+                mScrollRemainder = 0f;
+                int previousTopRow = mTopRow;
+                int previousHistoryRows = mEmulator == null ? 0 : mEmulator.getScreen().getActiveTranscriptRows();
+                mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
+                mEmulator = mTermSession.getEmulator();
+                mClient.onEmulatorSet();
 
-            // Update mTerminalCursorBlinkerRunnable inner class mEmulator on session change
-            if (mTerminalCursorBlinkerRunnable != null)
-                mTerminalCursorBlinkerRunnable.setEmulator(mEmulator);
+                // Update mTerminalCursorBlinkerRunnable inner class mEmulator on session change
+                if (mTerminalCursorBlinkerRunnable != null)
+                    mTerminalCursorBlinkerRunnable.setEmulator(mEmulator);
 
-            mTopRow = 0;
-            scrollTo(0, 0);
-            invalidate();
+                int historyRows = mEmulator.getScreen().getActiveTranscriptRows();
+                mTopRow = previousTopRow == 0 ? 0 : Math.max(-historyRows,
+                    Math.min(0, previousTopRow + previousHistoryRows - historyRows));
+                if (mTopRow == 0) mScrollOffsetPixels = 0f;
+                scrollTo(0, 0);
+                invalidate();
+            } finally {
+                Trace.endSection();
+            }
         }
     }
 
@@ -1162,7 +1387,17 @@ public final class TerminalView extends View {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+            Trace.beginSection("Terminal:draw");
+            canvas.save();
+            try {
+                float offset = getRenderOffsetPixels();
+                canvas.translate(0f, -offset);
+                mRenderer.render(mEmulator, canvas, getRenderTopRow(), sel[0], sel[1], sel[2], sel[3],
+                    getVisibleRenderRows(offset));
+            } finally {
+                canvas.restore();
+                Trace.endSection();
+            }
 
             // render the text selection handles
             renderTextSelection();
@@ -1174,8 +1409,38 @@ public final class TerminalView extends View {
         return mTermSession;
     }
 
+    /** Separate the received grid's size from the animated Android viewport. */
+    private float getRenderPixelPosition() {
+        if (mEmulator == null || mRenderer == null || mEmulator.isAlternateBufferActive()) return 0f;
+        int historyRows = mEmulator.getScreen().getActiveTranscriptRows();
+        if (historyRows == 0) return 0f;
+        float spacing = mRenderer.mFontLineSpacing;
+        // Use the target viewport, including its partial last row, so a settled layout keeps
+        // its normal origin. During motion this bottom anchor advances smoothly in pixels.
+        float livePixels = mViewportHeight > 0 ? mViewportHeight - getHeight() : 0f;
+        float selectedPixels = mTopRow * spacing + mScrollOffsetPixels;
+        float position = mTopRow == 0 ? livePixels : Math.min(selectedPixels, livePixels);
+        return Math.max(-historyRows * spacing, Math.min((mEmulator.mRows - 1) * spacing, position));
+    }
+
+    public int getRenderTopRow() {
+        return (int) Math.floor(getRenderPixelPosition() / mRenderer.mFontLineSpacing);
+    }
+
+    float getRenderOffsetPixels() {
+        return getRenderPixelPosition() - getRenderTopRow() * mRenderer.mFontLineSpacing;
+    }
+
+    private int getVisibleRenderRows(float offset) {
+        if (getHeight() == 0) return mEmulator.mRows;
+        return Math.max(1, (int) Math.ceil((getHeight() - mRenderer.mFontLineSpacingAndAscent + offset)
+            / mRenderer.mFontLineSpacing));
+    }
+
     private CharSequence getText() {
-        return mEmulator.getScreen().getSelectedText(0, mTopRow, mEmulator.mColumns, mTopRow + mEmulator.mRows);
+        int top = getRenderTopRow();
+        return mEmulator.getScreen().getSelectedText(0, top, mEmulator.mColumns,
+            Math.min(mEmulator.mRows - 1, top + getVisibleRenderRows(getRenderOffsetPixels()) - 1));
     }
 
     public int getCursorX(float x) {
@@ -1183,7 +1448,8 @@ public final class TerminalView extends View {
     }
 
     public int getCursorY(float y) {
-        return (int) (((y - 40) / mRenderer.mFontLineSpacing) + mTopRow);
+        return (int) Math.floor((y - mRenderer.mFontLineSpacingAndAscent + getRenderPixelPosition())
+            / mRenderer.mFontLineSpacing);
     }
 
     public int getPointX(int cx) {
@@ -1194,7 +1460,7 @@ public final class TerminalView extends View {
     }
 
     public int getPointY(int cy) {
-        return Math.round((cy - mTopRow) * mRenderer.mFontLineSpacing);
+        return Math.round(cy * mRenderer.mFontLineSpacing - getRenderPixelPosition());
     }
 
     public int getTopRow() {
@@ -1202,7 +1468,9 @@ public final class TerminalView extends View {
     }
 
     public void setTopRow(int mTopRow) {
+        stopFling();
         this.mTopRow = mTopRow;
+        mScrollOffsetPixels = 0f;
     }
 
 
@@ -1590,6 +1858,8 @@ public final class TerminalView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        updateSize();
+        updateOutputFramePacing();
 
         if (mTextSelectionCursorController != null) {
             getViewTreeObserver().addOnTouchModeChangeListener(mTextSelectionCursorController);
@@ -1599,6 +1869,14 @@ public final class TerminalView extends View {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        if (mTermSession != null) mTermSession.setOutputFramePacing(false);
+        stopFling();
+        resetRemoteScroll();
+        removeCallbacks(mokeNotifyTopRowRunnable);
+        mokeTopRowNotificationPosted = false;
+        removeCallbacks(mApplyPendingSize);
+        mImeAnimationRunning = false;
+        mViewportHeight = 0;
 
         if (mTextSelectionCursorController != null) {
             // Might solve the following exception
@@ -1608,6 +1886,22 @@ public final class TerminalView extends View {
             getViewTreeObserver().removeOnTouchModeChangeListener(mTextSelectionCursorController);
             mTextSelectionCursorController.onDetached();
         }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        updateOutputFramePacing();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        updateOutputFramePacing();
+    }
+
+    private void updateOutputFramePacing() {
+        if (mTermSession != null) mTermSession.setOutputFramePacing(getWindowVisibility() == VISIBLE && isShown());
     }
 
 

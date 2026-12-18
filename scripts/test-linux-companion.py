@@ -14,7 +14,7 @@ def attach():
  import pty
  pid,fd=pty.fork()
  if pid==0:
-  os.chdir(str(home)); os.execve('/bin/sh',['sh',str(home/'.local/bin/remote-work'),'installer-check'],env)
+  os.chdir(str(home)); os.execve(str(home/'.local/bin/remote-work'),['remote-work','installer-check'],env)
  children.append(pid)
  os.set_blocking(fd,False)
  return pid,fd

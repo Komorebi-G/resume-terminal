@@ -21,6 +21,7 @@ object CredentialCrypto {
     private const val IV_LEN = 12
     private const val TAG_BITS = 128
 
+    @Synchronized
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }

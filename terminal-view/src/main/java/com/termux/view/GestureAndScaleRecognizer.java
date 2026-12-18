@@ -11,8 +11,6 @@ final class GestureAndScaleRecognizer {
     public interface Listener {
         boolean onSingleTapUp(MotionEvent e);
 
-        boolean onDoubleTap(MotionEvent e);
-
         boolean onScroll(MotionEvent e2, float dx, float dy);
 
         boolean onFling(MotionEvent e, float velocityX, float velocityY);
@@ -21,7 +19,7 @@ final class GestureAndScaleRecognizer {
 
         boolean onDown(float x, float y);
 
-        boolean onUp(MotionEvent e);
+        void onUp(MotionEvent e);
 
         void onLongPress(MotionEvent e);
     }
@@ -30,11 +28,18 @@ final class GestureAndScaleRecognizer {
     private final ScaleGestureDetector mScaleDetector;
     final Listener mListener;
     boolean isAfterLongPress;
+    private boolean mSingleTapOnRelease;
 
     public GestureAndScaleRecognizer(Context context, Listener listener) {
         mListener = listener;
 
         mGestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onSingleTapUp(MotionEvent e) {
+                mSingleTapOnRelease = true;
+                return true;
+            }
+
             @Override
             public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
                 return mListener.onScroll(e2, dx, dy);
@@ -57,22 +62,9 @@ final class GestureAndScaleRecognizer {
             }
         }, null, true /* ignoreMultitouch */);
 
-        mGestureDetector.setOnDoubleTapListener(new GestureDetector.OnDoubleTapListener() {
-            @Override
-            public boolean onSingleTapConfirmed(MotionEvent e) {
-                return mListener.onSingleTapUp(e);
-            }
-
-            @Override
-            public boolean onDoubleTap(MotionEvent e) {
-                return mListener.onDoubleTap(e);
-            }
-
-            @Override
-            public boolean onDoubleTapEvent(MotionEvent e) {
-                return true;
-            }
-        });
+        // There is no double-tap action and quick scaling is disabled below.
+        // Dispatch taps on release instead of waiting for the double-tap timeout.
+        mGestureDetector.setOnDoubleTapListener(null);
 
         mScaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
@@ -89,6 +81,7 @@ final class GestureAndScaleRecognizer {
     }
 
     public void onTouchEvent(MotionEvent event) {
+        mSingleTapOnRelease = false;
         mGestureDetector.onTouchEvent(event);
         mScaleDetector.onTouchEvent(event);
         switch (event.getAction()) {
@@ -100,6 +93,7 @@ final class GestureAndScaleRecognizer {
                     // This behaviour is desired when in e.g. vim with mouse events, where we do not
                     // want to move the cursor when lifting finger after a long press.
                     mListener.onUp(event);
+                    if (mSingleTapOnRelease) mListener.onSingleTapUp(event);
                 }
                 break;
         }

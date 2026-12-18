@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * 首连指纹确认的等待/回答契约。
@@ -71,6 +72,36 @@ class HostKeyPromptTest {
 
         HostKeyPrompt.resolve(req.id, true)
         assertEquals(true, result.poll(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `已经取到旧请求的晚到回答不能覆盖拒绝`() {
+        val result = askAsync()
+        val req = awaitPending()
+        // resolve may capture Pending immediately before the timeout finishes it.
+        // Invoke that captured completion directly so the race is deterministic.
+        val pending = HostKeyPrompt::class.java.getDeclaredField("current").apply {
+            isAccessible = true
+        }.get(HostKeyPrompt)
+        val finish = HostKeyPrompt::class.java.getDeclaredMethod("finish", pending.javaClass, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val lock = HostKeyPrompt::class.java.getDeclaredField("lock").apply {
+            isAccessible = true
+        }.get(HostKeyPrompt) as ReentrantLock
+        lock.lock()
+        try {
+            finish.invoke(HostKeyPrompt, pending, false)
+            finish.invoke(HostKeyPrompt, pending, true)
+            assertEquals(false, pending.javaClass.getDeclaredField("trusted").apply {
+                isAccessible = true
+            }.getBoolean(pending))
+        } finally {
+            lock.unlock()
+        }
+        assertEquals(false, result.poll(2, TimeUnit.SECONDS))
+        assertNull(HostKeyPrompt.pending.value)
+        HostKeyPrompt.resolve(req.id, true)
+        assertNull(HostKeyPrompt.pending.value)
     }
 
     /**

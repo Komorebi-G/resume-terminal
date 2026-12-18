@@ -39,14 +39,24 @@
     <string name="zmx_empty">No persistent terminals yet</string>
     <string name="zmx_name_hint">Terminal name</string>
     <string name="zmx_checking">Loading terminals…</string>
-    <string name="zmx_not_installed">The companion is unavailable. You can keep using this temporary shell, or install it to create persistent terminals.</string>
-    <string name="zmx_install_scope">For Linux x86_64 / ARM64. Downloads verified zmx 0.8.1 from zmx.sh into this SSH user’s directory, plus ~/.local/bin/remote-work. No sudo required. The current shell stays temporary.</string>
+    <string name="zmx_not_installed">Persistent terminals are not installed</string>
+    <string name="zmx_install_scope">Installs remote-work under ~/.local for this account. No sudo, shell profile changes or interruption to your current shell.</string>
     <string name="zmx_install">Install and enable</string>
+    <string name="zmx_update">Update companion</string>
+    <string name="zmx_update_required">Update the host companion to enable single-device access and takeover confirmation. Running tasks will be preserved.</string>
+    <string name="zmx_title_update_required">Update the host companion to show terminal titles. Re-enter desktop terminals after updating; running tasks will be preserved.</string>
+    <string name="zmx_takeover_title">Terminal in use</string>
+    <string name="zmx_takeover_body">“%1$s” is in use on %2$s. Taking over disconnects that device while keeping the task running.</string>
+    <string name="zmx_takeover">Take over</string>
+    <string name="zmx_choose_other">Choose another terminal</string>
+    <string name="session_disconnected_short">disconnected</string>
+    <string name="zmx_remote_ended">Remote terminal ended</string>
+    <string name="zmx_taken_by">[taken over by %1$s; task still running]</string>
     <string name="zmx_installing">Installing the companion… You can keep using the shell.</string>
-    <string name="zmx_install_success">Companion ready. Create a new persistent terminal below; your current temporary shell and its programs are unchanged. On the computer, use ~/.local/bin/remote-work project.</string>
-    <string name="zmx_install_system">Automatic setup supports Linux. Continue with a temporary shell on this host.</string>
-    <string name="zmx_install_architecture">Automatic setup supports x86_64 and ARM64. Other architectures need a manual zmx installation.</string>
-    <string name="zmx_install_dependency">A required command is missing. Install the command named below on the host, then retry.</string>
+    <string name="zmx_install_success">Ready. Create a persistent terminal above. Your current shell stays open.</string>
+    <string name="zmx_install_system">Automatic setup requires Linux. Other systems can use plain SSH.</string>
+    <string name="zmx_install_architecture">Automatic setup supports x86_64 and ARM64. Other architectures require manual setup.</string>
+    <string name="zmx_install_dependency">Install the missing tools on the host, then try again.</string>
     <string name="zmx_install_write">The SSH user cannot write to the installation directory. Check permissions, free space and mount options, then retry.</string>
     <string name="zmx_install_conflict">An unrelated remote-work command already exists. Rename it or install the companion manually.</string>
     <string name="zmx_install_download">Download failed. Check the host internet connection, DNS, proxy and CA certificates, then retry.</string>
@@ -54,7 +64,7 @@
     <string name="zmx_runtime_error">zmx cannot run correctly. Check binary compatibility, noexec mounts and terminal directory permissions.</string>
     <string name="zmx_install_failed">Setup did not finish or the SSH response was lost. Refresh to check whether it completed, then retry if needed. Your temporary shell is still available.</string>
     <string name="zmx_keep_plain_shell">Continue using temporary shell</string>
-    <string name="zmx_plain_hint">Using a temporary shell; reconnecting may lose your work.</string>
+    <string name="zmx_plain_hint">This shell is temporary. Programs may exit when you disconnect.</string>
     <string name="zmx_setup">Set up persistence</string>
     <string name="zmx_control_unavailable">Could not load the remote terminals. Check the connection and retry.</string>
     <string name="zmx_invalid_response">The remote zmx response could not be understood.</string>
@@ -64,7 +74,7 @@
     <string name="zmx_stop">Stop</string>
     <string name="zmx_picker_prompt">Continue a terminal from your phone or computer, or create a new one.</string>
     <string name="zmx_plain_shell">Open a temporary shell</string>
-    <string name="zmx_disconnected">Disconnected. Reopen a running terminal from the persistent terminal list.</string>
+    <string name="zmx_disconnected">Phone disconnected</string>
     <string name="close_zmx_connection_confirm">Disconnect from “%1$s”? You can reopen a running persistent terminal from the list.</string>
     <string name="zmx_client_count">%1$d connected</string>
     <string name="tmux_new">New session</string>
@@ -125,9 +135,8 @@
     <!-- 会话 -->
     <string name="empty_sessions_title">No sessions</string>
     <string name="empty_sessions_hint">Pick a host under Hosts to start</string>
-    <string name="sessions_clear_ended">Clear ended (%1$d)</string>
+    <string name="sessions_clear_ended">Clear disconnected (%1$d)</string>
     <string name="session_ended_short">ended</string>
-    <string name="close_session">Close session</string>
     <string name="duplicate_session">Duplicate session</string>
     <string name="session_set_title">Set title</string>
     <string name="session_title_hint">Custom title (empty restores the dynamic title)</string>
@@ -222,7 +231,6 @@
     <string name="composer_field">Command / prompt</string>
     <string name="composer_clear">Clear</string>
     <string name="composer_send">Send</string>
-    <string name="composer_send_enter">Send + Enter</string>
 
     <!-- 外观 -->
     <string name="section_font">Font</string>
@@ -332,6 +340,7 @@
     <string name="files_transfer_queued">Queued</string>
     <string name="transfer_interrupted">Interrupted — the app was stopped</string>
     <string name="transfer_host_gone">That connection no longer exists</string>
+    <string name="transfer_destination_changed">The connection destination changed. Select the file again to transfer it to the new destination.</string>
     <string name="transfer_remote_missing">The remote file is gone</string>
     <string name="transfer_local_unwritable">Cannot write to the local file</string>
     <string name="transfer_local_unreadable">Cannot read the local file</string>
@@ -350,7 +359,7 @@
     <string name="hostkey_changed">⚠️ Host key changed!\n  saved:   %1$s\n  current: %2$s\nThis may be a man-in-the-middle attack; connection rejected. If you are sure the server rotated its key, open this connection’s edit page and tap “Clear saved host fingerprint”, then reconnect (deleting and re-adding the connection does not clear it).</string>
     <string name="hostkey_rejected">Host key for %1$s was not trusted; connection aborted.</string>
     <string name="hostkey_confirm_title">Trust this host?</string>
-    <string name="hostkey_confirm_body">First connection to %1$s. Check this fingerprint against the server before trusting it — on the server, run:\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\nTrusting the wrong key means whoever holds it can read this session from now on.</string>
+    <string name="hostkey_confirm_body">First connection to %1$s. Check this fingerprint with the host administrator or from a trusted terminal before accepting it.</string>
     <string name="hostkey_confirm_trust">Trust</string>
     <string name="menu_auto_trust_hostkey">Trust new hosts without asking</string>
     <string name="menu_auto_trust_hostkey_sub">Off: the first connection to a new host shows its fingerprint for confirmation. On: the fingerprint is recorded silently, so an interception on that first connection goes unnoticed. Key changes are always rejected either way.</string>
@@ -384,7 +393,6 @@
     <!-- 关闭会话二次确认 -->
     <string name="menu_confirm_close">Confirm before closing</string>
     <string name="menu_confirm_close_sub">Ask again before ending a session</string>
-    <string name="session_close">Close session</string>
     <string name="close_connection_confirm">End “%1$s”? Anything running in it will be terminated.</string>
 
     <!-- 凭据显隐 -->
@@ -457,7 +465,7 @@
     <string name="term_connect_failed">[connect failed: %1$s]</string>
     <string name="term_session_ended">[session ended]</string>
     <string name="term_left_tmux">[left tmux]</string>
-    <string name="term_left_zmx">[left persistent terminal]</string>
+    <string name="term_left_zmx">[disconnected from persistent terminal]</string>
     <string name="term_session_ended_code">[session ended (code %1$d)]</string>
     <string name="term_session_ended_signal">[session ended (signal %1$d)]</string>
     <string name="font_no_url">This font has no download URL</string>
@@ -469,8 +477,8 @@
     <string name="host_delete_title">Delete host</string>
     <string name="host_delete_confirm">Delete “%1$s”?
 Its saved password / private key and host fingerprint are removed too. This can\'t be undone.</string>
-    <string name="sessions_clear_ended_title">Clear ended sessions</string>
-    <string name="sessions_clear_ended_confirm">Clear %1$d ended sessions? Their terminal output is discarded.</string>
+    <string name="sessions_clear_ended_title">Clear disconnected connections</string>
+    <string name="sessions_clear_ended_confirm">Clear %1$d disconnected connection records? Output received on your phone is discarded. Remote tasks are unaffected.</string>
     <string name="action_clear">Clear</string>
     <string name="font_delete_title">Delete font</string>
     <string name="font_delete_confirm">Delete “%1$s”? You\'ll need to download or import it again to use it.</string>
@@ -485,23 +493,21 @@ Its saved password / private key and host fingerprint are removed too. This can\
     <string name="fwd_title">Port forwarding</string>
     <string name="fwd_add">Add</string>
     <string name="fwd_add_title">Add port forward</string>
-    <string name="fwd_hint">Forward a port on the remote machine to this phone and open it in a browser — handy for things like a remote dev server with no public address. Listens on this phone only; other devices on your network can\'t reach it.</string>
-    <string name="fwd_empty">No forwards yet. Tap Add, or tap a localhost link in the terminal.</string>
-    <string name="fwd_connecting">Remote %1$d · connecting…</string>
+    <string name="fwd_hint">Only this phone can access the local ports. Saved forwards stay active.</string>
+    <string name="fwd_empty">No forwards yet. Tap Add to choose a remote port.</string>
     <string name="fwd_row_remote">Remote %1$d</string>
-    <string name="fwd_failed">Disconnected</string>
+    <string name="fwd_failed">Unable to listen</string>
     <string name="fwd_copy_address">Copy address</string>
     <string name="fwd_stop">Stop</string>
     <string name="fwd_remote_port">Remote port</string>
     <string name="fwd_local_port">Local port (optional)</string>
-    <string name="fwd_local_port_hint">Leave empty to pick automatically</string>
-    <string name="fwd_local_port_invalid">Enter 1024–65535, or leave empty</string>
+    <string name="fwd_local_port_hint">Leave blank to prefer the same port. A specified port must be available.</string>
     <string name="fwd_open_failed">Forwarding failed: couldn\'t forward remote port %1$d</string>
     <string name="link_forward_open">Forward &amp; open</string>
     <string name="menu_port_forward">Port forwarding</string>
-    <string name="field_forward_ports">Ports to forward on connect (optional)</string>
-    <string name="field_forward_ports_hint">e.g. 5173, 8080 — set up automatically after connecting; see them in the terminal\'s port forwarding panel</string>
-    <string name="field_forward_ports_invalid">Not recognized: %1$s</string>
+    <string name="field_forward_ports">Saved forwards</string>
+    <string name="field_forward_ports_hint">Example 3000, 8080:18080. The number after the colon sets the local port.</string>
+    <string name="field_forward_ports_invalid">Invalid or conflicting rules  %1$s</string>
     <!-- 终端提醒 -->
     <string name="alert_bell">The terminal rang the bell</string>
     <string name="alert_channel_name">Terminal alerts</string>
@@ -511,7 +517,7 @@ Its saved password / private key and host fingerprint are removed too. This can\
     <string name="composer_prompt">Multiline prompt / text</string>
     <string name="composer_command_mode">Switch to single line</string>
     <string name="composer_multiline_mode">Expand multiline input</string>
-    <string name="composer_multiline_hint">Enter adds a line · arrow submits</string>
+    <string name="composer_multiline_hint">Enter adds a line · arrow sends text</string>
 
     <string name="quick_shortcut_configure">Quick key: %1$s · Change</string>
     <string name="quick_shortcut_title">Choose quick key</string>
@@ -522,4 +528,84 @@ Its saved password / private key and host fingerprint are removed too. This can\
     <string name="command_restore_draft">Draft saved · Restore</string>
     <string name="command_draft_busy">A draft is already saved. Send or clear this input before switching commands.</string>
     <string name="quick_shortcut_scroll_hint">Scroll for more choices</string>
+
+    <!-- Resume Terminal interaction improvements -->
+    <string name="composer_local_draft">Local draft · Send inserts text</string>
+    <string name="composer_draft_saved">Unsent draft saved</string>
+    <string name="composer_wait_connection">Send when the connection is ready</string>
+    <string name="connection_connecting">Connecting</string>
+    <string name="connection_ready">Connected</string>
+    <string name="reader_open">Read history</string>
+    <string name="reader_title">History reader</string>
+    <string name="reader_live">Return to live terminal</string>
+    <string name="reader_copy_all">Copy all history</string>
+    <string name="reader_refresh">Refresh snapshot</string>
+    <string name="reader_search">Search received history</string>
+    <string name="reader_clear_search">Clear search</string>
+    <string name="reader_snapshot_hint">Received history · frozen for reading</string>
+    <string name="reader_match_count">%1$d / %2$d matching lines</string>
+    <string name="reader_previous">Previous</string>
+    <string name="reader_next">Next</string>
+    <string name="keys_compact">Use one row of keys</string>
+    <string name="keys_full">Use two rows of keys</string>
+    <string name="work_continue">Continue last work</string>
+    <string name="work_new_connection">New connection</string>
+    <string name="host_more_options">More connection options</string>
+    <string name="host_less_options">Hide extra options</string>
+    <string name="host_save_connect">Save and connect</string>
+    <string name="field_discover_ports">Service discovery</string>
+    <string name="field_ignored_ports">Ports excluded from discovery</string>
+    <string name="field_ignored_ports_hint">Separate remote ports with commas. Manual and saved forwards take priority.</string>
+    <string name="fwd_discovery_active">Checks every 5 seconds. Stopped ports stay off for this connection.</string>
+    <string name="fwd_discovery_unavailable">Discovery needs Linux and Python 3. You can still add a port manually.</string>
+    <string name="search_hosts">Search names, addresses or groups</string>
+    <string name="search_sessions">Search sessions or hosts</string>
+    <string name="search_terminals">Search names, titles or paths</string>
+    <string name="search_none">No matches</string>
+    <string name="search_clear">Clear search</string>
+    <string name="host_port_invalid">Enter a port from 1 to 65535</string>
+    <string name="host_connection_settings">Connection options</string>
+    <string name="host_forward_settings">Port forwarding</string>
+    <string name="host_port_label">Port %1$d</string>
+    <string name="zmx_busy_short">In use</string>
+    <string name="zmx_name_rules">Use up to 64 bytes. Avoid slashes, control characters and a leading dash.</string>
+    <string name="zmx_name_taken">A terminal with this name already exists. Select it from the list.</string>
+    <string name="zmx_end_action">End terminal</string>
+    <string name="zmx_disconnect_action">Disconnect</string>
+    <string name="zmx_session_hint">Tasks on the host keep running after you disconnect.</string>
+    <string name="zmx_name_required">Enter a terminal name</string>
+    <string name="session_remove">Remove record</string>
+    <string name="session_remove_confirm">Remove “%1$s” and its output from this phone? Remote tasks are unaffected.</string>
+    <string name="fwd_mode_auto">Forward automatically</string>
+    <string name="fwd_mode_list">List services only</string>
+    <string name="fwd_mode_off">Discovery off</string>
+    <string name="fwd_in_use">Port busy or unavailable. Try another or leave it blank.</string>
+    <string name="fwd_offline">Connect to the host to start forwarding.</string>
+    <string name="fwd_paused">Forwarding paused. All local ports have been released.</string>
+    <string name="fwd_remote_error">Cannot reach the service. Check the service and SSH forwarding permissions.</string>
+    <string name="fwd_pause">Pause all</string>
+    <string name="fwd_resume">Resume</string>
+    <string name="fwd_shared">Shared by %1$d connected terminals on this host.</string>
+    <string name="fwd_save_failed">Unable to save preferences. Check whether the host has changed.</string>
+    <string name="fwd_restart">Restart</string>
+    <string name="fwd_stopped">Stopped</string>
+    <string name="fwd_unknown">Unknown process</string>
+    <string name="fwd_forward">Forward</string>
+    <string name="fwd_fixed">Saved</string>
+    <string name="fwd_manual">Manual</string>
+    <string name="fwd_edit">Edit forward</string>
+    <string name="fwd_fallback">Matching port unavailable. Assigned a free port.</string>
+    <string name="fwd_duplicate">Already forwarded. Edit the existing entry.</string>
+    <string name="fwd_remember">Forward on future connections</string>
+    <string name="zmx_host_report">Host environment</string>
+    <string name="zmx_host_python">Python 3.8 or later with the standard library is required.</string>
+    <string name="zmx_host_commands">Missing tools — %1$s</string>
+    <string name="zmx_host_existing">Setup will verify and try to reuse the existing zmx binary.</string>
+    <string name="zmx_host_download">Setup will download and verify zmx 0.8.1.</string>
+    <string name="zmx_host_no_discovery">Service discovery is unavailable. You can still add ports manually.</string>
+    <string name="zmx_host_retry">Refresh after fixing these issues or keep using the temporary shell.</string>
+    <string name="zmx_host_unchecked">Host details are unavailable. Refresh to check again. Setup verifies dependencies and downloads a verified zmx if needed.</string>
+    <string name="zmx_host_status">Check host</string>
+    <string name="fwd_edit_failed">Local port %1$d is unavailable. Your previous address is still active.</string>
+    <string name="hostkey_check_command">Check this key type on the host</string>
 </resources>

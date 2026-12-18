@@ -2,6 +2,7 @@ package com.briqt.moke.terminal.sftp
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
@@ -100,5 +101,26 @@ class TransferResumeTest {
         assertTrue(back.done == 123L && back.remoteSize == 456L && back.remoteMtime == 789L)
         assertTrue(back.localUri == "content://x/y" && back.treeUri == "content://tree")
         assertTrue(back.state == TransferState.FAILED && back.error == "boom")
+    }
+
+    @Test
+    fun `恢复旧任务表时保留刚入队的新任务`() {
+        val old = download(done = 100, size = 1000, mtime = 42).copy(id = "old", state = TransferState.FAILED)
+        val added = upload(done = 0, total = 2000).copy(id = "new")
+        assertEquals(listOf(old, added), mergeRestoredTransfers(listOf(old), listOf(added)))
+        val retry = old.copy(state = TransferState.QUEUED)
+        assertEquals(listOf(retry), mergeRestoredTransfers(listOf(old), listOf(retry)))
+    }
+
+    @Test
+    fun `取消后马上继续不被旧请求的结果覆盖`() {
+        val queuedRetry = upload(done = 500, total = 1000).copy(state = TransferState.QUEUED)
+        assertEquals(queuedRetry, completedTransferState(queuedRetry, cancelled = true))
+        assertEquals(queuedRetry, completedTransferState(queuedRetry, cancelled = true, error = "socket closed"))
+        val cancelled = queuedRetry.copy(state = TransferState.CANCELLED)
+        assertEquals(cancelled, completedTransferState(cancelled, cancelled = false))
+        val running = queuedRetry.copy(state = TransferState.RUNNING)
+        assertEquals(TransferState.DONE, completedTransferState(running, cancelled = false).state)
+        assertEquals(TransferState.FAILED, completedTransferState(running, cancelled = false, error = "denied").state)
     }
 }

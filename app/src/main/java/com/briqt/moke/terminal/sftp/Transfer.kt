@@ -1,6 +1,9 @@
 package com.briqt.moke.terminal.sftp
 
+import com.briqt.moke.data.Host
+import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.UUID
 
 enum class TransferDirection { UPLOAD, DOWNLOAD }
@@ -24,6 +27,8 @@ data class TransferTask(
     val id: String = UUID.randomUUID().toString(),
     val hostId: String,
     val hostLabel: String,
+    /** Destination checked when queued; deliberately excludes passwords and private keys. */
+    val routeIdentity: String = "",
     val direction: TransferDirection,
     /** 远端文件完整路径。 */
     val remotePath: String,
@@ -56,6 +61,7 @@ data class TransferTask(
         put("id", id)
         put("hostId", hostId)
         put("hostLabel", hostLabel)
+        put("routeIdentity", routeIdentity)
         put("direction", direction.name)
         put("remotePath", remotePath)
         put("name", name)
@@ -76,6 +82,7 @@ data class TransferTask(
             id = o.optString("id", UUID.randomUUID().toString()),
             hostId = o.optString("hostId", ""),
             hostLabel = o.optString("hostLabel", ""),
+            routeIdentity = o.optString("routeIdentity", ""),
             direction = runCatching { TransferDirection.valueOf(o.optString("direction", "DOWNLOAD")) }
                 .getOrDefault(TransferDirection.DOWNLOAD),
             remotePath = o.optString("remotePath", ""),
@@ -120,3 +127,13 @@ data class TransferTask(
         }
     }
 }
+
+internal fun transferRouteIdentity(host: Host, jump: Host?): String {
+    fun destination(h: Host) = listOf(h.host, h.port.toString(), h.username, h.useMosh.toString())
+    val route = destination(host) + listOf(host.jumpHostId) + (jump?.let(::destination) ?: listOf(""))
+    val bytes = JSONArray(route).toString().toByteArray(Charsets.UTF_8)
+    return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+internal fun TransferTask.matchesRoute(host: Host, jump: Host?): Boolean =
+    routeIdentity.isEmpty() || routeIdentity == transferRouteIdentity(host, jump)

@@ -2,7 +2,13 @@
  * Original copyright and licenses retained; see COPYRIGHT.md. */
 package com.briqt.moke.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -46,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
@@ -65,11 +73,14 @@ fun HostEditScreen(
     onCancel: () -> Unit,
     /** 该 host:port 已记录的指纹（null=无记录），用于「清除已保存的主机指纹」。 */
     savedFingerprint: String? = null,
+    onSaveAndConnect: ((Host) -> Unit)? = null,
     onClearFingerprint: (String, Int) -> Unit = { _, _ -> },
 ) {
-    val base = initial ?: Host(persistence = SessionPersistence.ZMX)
+    val base = remember(initial) { initial ?: Host(persistence = SessionPersistence.ZMX, confirmPorts = true) }
+    var advanced by remember { mutableStateOf(false) }
+    var showForwards by remember { mutableStateOf(false) }
     var label by remember { mutableStateOf(base.label) }
-    var host by remember { mutableStateOf(base.host) }
+    var host by remember { mutableStateOf(normalizeAddress(base.host)) }
     var port by remember { mutableStateOf(base.port.toString()) }
     var username by remember { mutableStateOf(base.username) }
     var authType by remember { mutableStateOf(base.authType) }
@@ -85,8 +96,13 @@ fun HostEditScreen(
     var startupCommand by remember { mutableStateOf(base.startupCommand) }
     var loginCommand by remember { mutableStateOf(base.loginCommand) }
     var forwardPorts by remember { mutableStateOf(base.forwardPorts) }
+    var mode by remember { mutableStateOf(PortForwards.Settings.from(base).mode) }
+    var ignoredPorts by remember { mutableStateOf(base.ignoredPorts) }
     // 非法项不静默丢弃：列出来并禁止保存，免得用户以为配好了、连上却什么都没转。
-    val forwardInvalid = PortForwards.parsePorts(forwardPorts).invalid
+    val fixed = remember(forwardPorts) { PortForwards.parseRules(forwardPorts) }
+    val ignored = remember(ignoredPorts) { PortForwards.parsePorts(ignoredPorts) }
+    val invalidRules = fixed.invalid.isNotEmpty() || ignored.invalid.isNotEmpty()
+    val validPort = PortForwards.port(port) != null
     var group by remember { mutableStateOf(base.group) }
     var persistence by remember { mutableStateOf(base.persistence) }
     var fingerprintCleared by remember { mutableStateOf(false) }
@@ -99,6 +115,23 @@ fun HostEditScreen(
         }
     // 已有分组（动态枚举：来自各主机的 group 字段，无独立管理；无主机使用的分组自然不出现）。
     val existingGroups = allHosts.mapNotNull { it.group.trim().ifBlank { null } }.distinct().sorted()
+
+    val canSave = host.isNotBlank() && username.isNotBlank() && validPort && !invalidRules &&
+        (authType != AuthType.KEY || privateKey.isNotBlank())
+    fun save(action: (Host) -> Unit) {
+        if (!canSave) return
+        action(base.copy(
+            label = label.trim(), host = host.trim(), port = port.toInt(), username = username.trim(),
+            authType = authType, password = password, privateKeyPem = privateKey, passphrase = passphrase,
+            useMosh = useMosh, jumpHostId = jumpHostId, startupCommand = startupCommand.trim(),
+            loginCommand = loginCommand.trim(), group = group.trim(),
+            discoverPorts = mode != PortForwards.Mode.OFF, confirmPorts = mode == PortForwards.Mode.LIST,
+            forwardPorts = fixed.items.joinToString(", "), ignoredPorts = ignored.ports.joinToString(", "),
+            tmuxSessionName = base.tmuxSessionName.takeIf { persistence == SessionPersistence.TMUX }.orEmpty(),
+            zmxSessionName = base.zmxSessionName.takeIf { persistence == SessionPersistence.ZMX }.orEmpty(),
+            persistence = persistence,
+        ))
+    }
 
     Scaffold(
         topBar = {
@@ -113,6 +146,11 @@ fun HostEditScreen(
                 navigationIcon = {
                     IconButton(onClick = onCancel) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.action_back))
+                    }
+                },
+                actions = {
+                    TextButton(enabled = canSave, onClick = { save(onSave) }) {
+                        Text(stringResource(R.string.action_save), fontWeight = FontWeight.SemiBold)
                     }
                 },
                 expandedHeight = MokeDimens.topBarHeight,
@@ -130,7 +168,7 @@ fun HostEditScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                // 键盘弹起时收缩滚动视口（而非被遮挡），底部取消/保存始终可滚到、可点。
+                // Keep the edited field above the IME. Save stays in the top bar.
                 .consumeWindowInsets(padding)
                 .imePadding()
                 .padding(16.dp)
@@ -142,29 +180,27 @@ fun HostEditScreen(
                 label = { Text(stringResource(R.string.field_name)) }, singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            // 分组：可编辑下拉——点箭头列出已有分组、输入即可新建（动态枚举，无独立管理）。
-            EditableDropdownField(
-                label = stringResource(R.string.field_group),
-                value = group,
-                onValueChange = { group = it },
-                options = existingGroups,
-                modifier = Modifier.fillMaxWidth(),
-            )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
-                    value = host, onValueChange = { host = it },
+                    value = host, onValueChange = { host = normalizeAddress(it) },
                     label = { Text(stringResource(R.string.field_host)) }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                     modifier = Modifier.weight(2f),
                 )
                 OutlinedTextField(
-                    value = port, onValueChange = { port = it.filter(Char::isDigit) },
+                    value = port, onValueChange = { port = it.trim() },
+                    isError = !validPort,
                     label = { Text(stringResource(R.string.field_port)) }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
                 )
             }
+            if (!validPort) Text(stringResource(R.string.host_port_invalid),
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             OutlinedTextField(
                 value = username, onValueChange = { username = it },
                 label = { Text(stringResource(R.string.field_username)) }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -185,6 +221,7 @@ fun HostEditScreen(
                 OutlinedTextField(
                     value = password, onValueChange = { password = it },
                     label = { Text(stringResource(R.string.field_password)) }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                     visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = { RevealToggle(showPassword) { showPassword = !showPassword } },
                     modifier = Modifier.fillMaxWidth(),
@@ -219,52 +256,6 @@ fun HostEditScreen(
                     trailingIcon = { RevealToggle(showPassphrase) { showPassphrase = !showPassphrase } },
                     modifier = Modifier.fillMaxWidth(),
                 )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.label_protocol), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = !useMosh,
-                        onClick = { useMosh = false },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    ) { Text("SSH") }
-                    SegmentedButton(
-                        selected = useMosh,
-                        onClick = { useMosh = true },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    ) { Text("mosh") }
-                }
-            }
-
-            // 跳板机（可选）：仅在已有其它主机时展示。
-            if (jumpOptions.size > 1) {
-                RichDropdown(
-                    label = stringResource(R.string.field_jump_host),
-                    options = jumpOptions,
-                    selectedId = jumpHostId,
-                    onSelect = { jumpHostId = it },
-                )
-                // mosh + 跳板机：跳板机只接引导那段 SSH，数据面(UDP)仍需目标从本机直达。
-                // 友好说明（info 图标 + 中性色），不硬禁、不吞——那个"UDP 直达、仅 SSH 受限"的窄场景仍成立。
-                if (useMosh && jumpHostId.isNotBlank()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            Icons.Outlined.Info,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            stringResource(R.string.mosh_jump_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
             }
 
             // 会话持久化：选 tmux 后，连接这台主机即进入 tmux 会话（记住过会话名就直接进）。
@@ -314,137 +305,178 @@ fun HostEditScreen(
                 )
             }
 
-            // 启动命令：协议级 exec（SSH command channel / mosh-server --），空=远端默认 login shell。
-            // 与「登录后自动执行」是两回事：那条是 shell 起来之后往 PTY 里敲的一行。
-            // 会话持久化=tmux 时这个位置归 tmux 附加命令，字段置灰并说明原因。
-            val startupEnabled = persistence == SessionPersistence.NONE
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                OutlinedTextField(
-                    value = startupCommand, onValueChange = { startupCommand = it },
-                    label = { Text(stringResource(R.string.field_startup_command)) },
-                    placeholder = { Text(stringResource(R.string.startup_command_hint)) },
-                    enabled = startupEnabled,
-                    singleLine = true,
+            if (initial == null && onSaveAndConnect != null) {
+                Button(onClick = { save(onSaveAndConnect) }, enabled = canSave, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.host_save_connect))
+                }
+            }
+            OptionsHeader(stringResource(R.string.host_forward_settings), showForwards, invalidRules) {
+                showForwards = !showForwards
+            }
+            if (showForwards) {
+                ForwardModePicker(mode) { mode = it }
+                PortField(forwardPorts, { forwardPorts = it }, fixed.invalid,
+                    stringResource(R.string.field_forward_ports), stringResource(R.string.field_forward_ports_hint))
+                PortField(ignoredPorts, { ignoredPorts = it }, ignored.invalid,
+                    stringResource(R.string.field_ignored_ports), stringResource(R.string.field_ignored_ports_hint))
+            }
+            OptionsHeader(stringResource(R.string.host_connection_settings), advanced) { advanced = !advanced }
+            if (advanced) {
+                // 分组：可编辑下拉——点箭头列出已有分组、输入即可新建（动态枚举，无独立管理）。
+                EditableDropdownField(
+                    label = stringResource(R.string.field_group),
+                    value = group,
+                    onValueChange = { group = it },
+                    options = existingGroups,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Text(
-                    stringResource(
-                        if (startupEnabled) R.string.startup_command_help
-                        else R.string.startup_command_persistence_note
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // 登录后自动执行：支持多行（每行一条命令，按序执行）；传输层按 "命令+\n" 原样下发。
-            OutlinedTextField(
-                value = loginCommand, onValueChange = { loginCommand = it },
-                enabled = persistence == SessionPersistence.NONE,
-                label = { Text(stringResource(R.string.field_login_command)) },
-                placeholder = { Text(stringResource(R.string.login_command_hint)) },
-                minLines = 1, maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // 连接后自动转发的端口：固定的开发端口不必每次手动加。
-            OutlinedTextField(
-                value = forwardPorts, onValueChange = { forwardPorts = it },
-                label = { Text(stringResource(R.string.field_forward_ports)) },
-                supportingText = {
-                    Text(
-                        if (forwardInvalid.isEmpty()) stringResource(R.string.field_forward_ports_hint)
-                        else stringResource(R.string.field_forward_ports_invalid, forwardInvalid.joinToString(", "))
-                    )
-                },
-                isError = forwardInvalid.isNotEmpty(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // 主机指纹：服务器换过密钥时的自救路径。指纹按 host:port 存、与本条目无关，
-            // 删除重建连接不会清除它——社区实报有人因此彻底连不上、只能清应用数据。
-            if (host.isNotBlank()) {
-                if (confirmClearFingerprint) {
-                    val target = KnownHosts.idOf(host.trim(), port.toIntOrNull() ?: 22)
-                    ConfirmDialog(
-                        title = stringResource(R.string.hostkey_clear),
-                        message = stringResource(R.string.hostkey_clear_confirm, target),
-                        confirmLabel = stringResource(R.string.action_clear_fingerprint),
-                        destructive = true,
-                        onConfirm = {
-                            confirmClearFingerprint = false
-                            onClearFingerprint(host.trim(), port.toIntOrNull() ?: 22)
-                            fingerprintCleared = true
-                        },
-                        onDismiss = { confirmClearFingerprint = false },
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.label_protocol), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = !useMosh,
+                            onClick = { useMosh = false },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) { Text("SSH") }
+                        SegmentedButton(
+                            selected = useMosh,
+                            onClick = { useMosh = true },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) { Text("mosh") }
+                    }
                 }
+
+                // 跳板机（可选）：仅在已有其它主机时展示。
+                if (jumpOptions.size > 1) {
+                    RichDropdown(
+                        label = stringResource(R.string.field_jump_host),
+                        options = jumpOptions,
+                        selectedId = jumpHostId,
+                        onSelect = { jumpHostId = it },
+                    )
+                    // mosh + 跳板机：跳板机只接引导那段 SSH，数据面(UDP)仍需目标从本机直达。
+                    // 友好说明（info 图标 + 中性色），不硬禁、不吞——那个"UDP 直达、仅 SSH 受限"的窄场景仍成立。
+                    if (useMosh && jumpHostId.isNotBlank()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                Icons.Outlined.Info,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                stringResource(R.string.mosh_jump_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+
+                val startupEnabled = persistence == SessionPersistence.NONE
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TextButton(
-                        // 清除后下次连接要重新确认指纹，属于安全相关的不可逆操作：二次确认。
-                        onClick = { confirmClearFingerprint = true },
-                        enabled = savedFingerprint != null && !fingerprintCleared,
-                        contentPadding = PaddingValues(0.dp),
-                    ) { Text(stringResource(R.string.hostkey_clear)) }
+                    OutlinedTextField(
+                        value = startupCommand, onValueChange = { startupCommand = it },
+                        label = { Text(stringResource(R.string.field_startup_command)) },
+                        placeholder = { Text(stringResource(R.string.startup_command_hint)) },
+                        enabled = startupEnabled,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Text(
-                        when {
-                            fingerprintCleared -> stringResource(R.string.hostkey_cleared)
-                            savedFingerprint != null ->
-                                stringResource(R.string.hostkey_clear_hint, savedFingerprint)
-                            else -> stringResource(R.string.hostkey_none)
-                        },
+                        stringResource(
+                            if (startupEnabled) R.string.startup_command_help
+                            else R.string.startup_command_persistence_note
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+
+                // 登录后自动执行：支持多行（每行一条命令，按序执行）；传输层按 "命令+\n" 原样下发。
+                OutlinedTextField(
+                    value = loginCommand, onValueChange = { loginCommand = it },
+                    enabled = persistence == SessionPersistence.NONE,
+                    label = { Text(stringResource(R.string.field_login_command)) },
+                    placeholder = { Text(stringResource(R.string.login_command_hint)) },
+                    minLines = 1, maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // 主机指纹：服务器换过密钥时的自救路径。指纹按 host:port 存、与本条目无关，
+                // 删除重建连接不会清除它——社区实报有人因此彻底连不上、只能清应用数据。
+                if (host.isNotBlank()) {
+                    if (confirmClearFingerprint) {
+                        val target = KnownHosts.idOf(host.trim(), port.toIntOrNull() ?: 22)
+                        ConfirmDialog(
+                            title = stringResource(R.string.hostkey_clear),
+                            message = stringResource(R.string.hostkey_clear_confirm, target),
+                            confirmLabel = stringResource(R.string.action_clear_fingerprint),
+                            destructive = true,
+                            onConfirm = {
+                                confirmClearFingerprint = false
+                                onClearFingerprint(host.trim(), port.toIntOrNull() ?: 22)
+                                fingerprintCleared = true
+                            },
+                            onDismiss = { confirmClearFingerprint = false },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(
+                            // 清除后下次连接要重新确认指纹，属于安全相关的不可逆操作：二次确认。
+                            onClick = { confirmClearFingerprint = true },
+                            enabled = savedFingerprint != null && !fingerprintCleared,
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text(stringResource(R.string.hostkey_clear)) }
+                        Text(
+                            when {
+                                fingerprintCleared -> stringResource(R.string.hostkey_cleared)
+                                savedFingerprint != null ->
+                                    stringResource(R.string.hostkey_clear_hint, savedFingerprint)
+                                else -> stringResource(R.string.hostkey_none)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                TextButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.action_cancel)) }
-                Button(
-                    onClick = {
-                        onSave(
-                            base.copy(
-                                label = label.trim(),
-                                host = host.trim(),
-                                port = port.toIntOrNull() ?: 22,
-                                username = username.trim(),
-                                authType = authType,
-                                password = password,
-                                privateKeyPem = privateKey,
-                                passphrase = passphrase,
-                                useMosh = useMosh,
-                                jumpHostId = jumpHostId,
-                                startupCommand = startupCommand.trim(),
-                                loginCommand = loginCommand.trim(),
-                                forwardPorts = PortForwards.parsePorts(forwardPorts).ports.joinToString(", "),
-                                group = group.trim(),
-                                persistence = persistence,
-                                // 关掉持久化时一并忘记记住的会话名，避免下次重新开启后悄悄附加到旧会话。
-                                tmuxSessionName = if (persistence == SessionPersistence.TMUX) {
-                                    base.tmuxSessionName
-                                } else {
-                                    ""
-                                },
-                                zmxSessionName = if (persistence == SessionPersistence.ZMX) {
-                                    base.zmxSessionName
-                                } else {
-                                    ""
-                                },
-                            )
-                        )
-                    },
-                    enabled = host.isNotBlank() && username.isNotBlank() && forwardInvalid.isEmpty(),
-                    modifier = Modifier.weight(1f),
-                ) { Text(stringResource(R.string.action_save)) }
-            }
         }
         }
     }
+}
+
+@Composable
+private fun OptionsHeader(label: String, expanded: Boolean, invalid: Boolean = false, onClick: () -> Unit) {
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f),
+            color = if (invalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            stringResource(if (expanded) R.string.group_collapse else R.string.group_expand),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun PortField(value: String, change: (String) -> Unit, invalid: List<String>, label: String, hint: String) {
+    OutlinedTextField(
+        value = value, onValueChange = change,
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingText = {
+            Text(if (invalid.isEmpty()) hint else stringResource(R.string.field_forward_ports_invalid, invalid.joinToString(", ")))
+        },
+        isError = invalid.isNotEmpty(), singleLine = true, modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 /** 凭据字段尾部的「眼睛」开关：[revealed] 为真表示当前明文可见，点击即切换。 */
@@ -474,3 +506,7 @@ private fun keySummary(pem: String): String {
     }
     return "•••••••• $kind · ${pem.trim().length} chars"
 }
+
+// Chinese keyboards may emit an ideographic full stop even in a URL field.
+internal fun normalizeAddress(value: String) = value.replace('。', '.').replace('．', '.')
+    .replace('｡', '.').replace('：', ':')

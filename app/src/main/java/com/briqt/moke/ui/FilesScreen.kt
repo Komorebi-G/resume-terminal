@@ -316,10 +316,14 @@ fun FilesScreen(
             onDismissRequest = onOverwriteCancel,
             title = { Text(stringResource(R.string.files_overwrite_title)) },
             text = {
-                Text(
-                    stringResource(R.string.files_overwrite_message, conflict.names.joinToString("\n")),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("${conflict.target.host.displayName} · ${conflict.target.directory}",
+                        style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        stringResource(R.string.files_overwrite_message, conflict.names.joinToString("\n")),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = onOverwriteConfirm) {

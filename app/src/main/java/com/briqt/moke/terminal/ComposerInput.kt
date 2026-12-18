@@ -9,7 +9,7 @@ object ComposerInput {
 
     fun shortcut(draft: String, bytes: String): Dispatch = when (bytes) {
         // Interrupt/cancel must never insert the unsent draft into a running task.
-        "\u0003", "\u001b" -> Dispatch(key = bytes)
+        "\u0003", "\u001b" -> Dispatch(key = bytes, remainingDraft = draft)
         // These change Codex UI/mode; keep the unsubmitted prompt in the editor.
         "\u001b[1;3A", "\u001b[1;3B", "\u001b[1;2D", "\u001b[1;2C", "\u001b[Z" ->
             Dispatch(key = bytes, remainingDraft = draft)
@@ -17,7 +17,7 @@ object ComposerInput {
         else -> Dispatch(text = draft, key = bytes)
     }
 
-    fun send(draft: String, enter: Boolean) = Dispatch(text = draft, key = if (enter) "\r" else "")
+    fun send(draft: String) = Dispatch(text = draft)
 
     /** A single ASCII insertion after explicit Ctrl/Alt activation is a shortcut, even if
      * the IME marks the letter as composing. Otherwise Ctrl+C on Gboard never fires.

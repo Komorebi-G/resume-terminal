@@ -65,6 +65,12 @@ mosh 集成：`libmosh-client.so`（mosh 1.4.0 前端 + [rjyo/mosh-android](http
 - [zmx](https://github.com/neurosnap/zmx)，0.8.1，MIT 许可；由安装脚本从官方分发站下载独立二进制，不打包进 APK。校验值见 `app/src/main/assets/companion/install.sh`，安装说明见 `docs/SETUP.md`。APK 内置本项目的安装脚本和入口脚本，zmx 二进制仍由远端单独下载。
 - 本产品基于 [Moke](https://github.com/briqt/moke)，上游提交 `2aee58b3159b91517632eaac981205fd5b692459`，GPL-3.0-or-later；保留源代码的著作权与许可声明。
 
+## 续端 PC 的原生终端控件
+
+- 源码来自 [Microsoft Windows Terminal](https://github.com/microsoft/terminal/tree/main/src/cascadia/WpfTerminalControl)，MIT 许可，未修改。桌面壳与 WSL 桥接代码采用本项目的 GPL-3.0-or-later。
+- 构建使用 NuGet 上 CI2Nuget Repackage Team 提供的 `CI.Microsoft.Terminal.Wpf` **1.25.260303002**；它是原生控件的 CI 重打包版本，并非 Microsoft 正式发布的嵌入 SDK。包中记录的源提交为 `9ae724aa5b080aafbeea2bbf88db630b182cc802`。
+- 安装脚本固定版本并校验完整 NuGet 包的 SHA-256：`3e639a019607432552f8bb3385b51d065ff8cb19608d4c7e17528c9481a10545`，只提取 `net472` 托管程序集与 `win-x64` 原生 DLL。原生二进制和构建缓存不入库；分发目录保留 [Microsoft 许可](desktop/MICROSOFT_TERMINAL_LICENSE.txt)。
+
 ## 续端对终端组件的追加修改
 
 2026-09-30 至 2026-10-01，本分支修改 `TerminalEmulator` 的粘贴控制字符过滤、`TerminalTransport` 的 exec 超时接口、`TerminalView` 的 IME 和硬件复制粘贴路径及 `TextSelectionCursorController` 的选区处理，并补充回归测试。这些终端组件及其测试继续采用 Apache-2.0，原作者通知保留。Android 产品层和本分支配套安装/入口脚本采用 GPL-3.0-or-later；独立下载的 zmx 仍采用自己的 MIT 许可。

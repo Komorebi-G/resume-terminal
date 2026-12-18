@@ -10,6 +10,11 @@ object RemotePath {
 
     const val ROOT = "/"
 
+    /** DocumentsProvider names are untrusted; an upload stays in its chosen directory. */
+    fun uploadName(displayName: String): String = displayName.substringAfterLast('/')
+        .replace("\u0000", "")
+        .takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "file"
+
     /** 折叠重复分隔符、消解 `.` 与 `..`、去掉结尾 `/`（根除外）。相对路径保持相对。 */
     fun normalize(path: String): String {
         if (path.isEmpty()) return ""

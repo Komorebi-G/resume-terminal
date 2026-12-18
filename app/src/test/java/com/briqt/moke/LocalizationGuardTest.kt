@@ -35,6 +35,7 @@ class LocalizationGuardTest {
         Allow("TerminalThemes.kt", "配色方案的中文显示名（第 3 个位置参数），按语言二选一"),
         // 外观预览的样张内容：故意含中日韩字形，用来演示回退字体的渲染效果。
         Allow("PreviewTransport.kt", "外观预览样张，故意含 CJK 以演示字体回退"),
+        Allow("--app --device", "远端设备昵称，与电脑端持久锁记录一致，不随 App 界面语言变化"),
     )
 
     private data class Allow(val marker: String, val why: String)

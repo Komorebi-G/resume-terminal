@@ -1,5 +1,6 @@
 package com.briqt.moke.ui
 
+import androidx.activity.compose.BackHandler
 import android.app.Activity
 import android.os.Build
 import android.content.ClipData
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -41,7 +43,7 @@ import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardAlt
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -60,7 +62,10 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -152,6 +157,9 @@ fun HomeScreen(
     onOpenAppearance: () -> Unit,
     onOpenTerminalSettings: () -> Unit,
     onOpenAbout: () -> Unit,
+    recentWorkLabel: String? = null,
+    onContinueLastWork: () -> Unit = {},
+    onNewConnection: (Host) -> Unit = onConnectHost,
 ) {
     // 会话列表里点「关闭」也走二次确认（与终端页 ⋮ 一致），避免误触断掉正在跑的活。
     var pendingClose by remember { mutableStateOf<String?>(null) }
@@ -179,6 +187,9 @@ fun HomeScreen(
         }
     }
 
+    var query by remember(tab) { mutableStateOf<String?>(null) }
+    BackHandler(query != null) { query = null }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -193,11 +204,9 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                 },
-                // 会话页把分组/排序收进标题栏右侧（两个紧凑胶囊）；连接页固定按项目分组、无排序，故不放按钮。
                 actions = {
-                    when (tab) {
-                        HomeTab.Connections -> {}
-                        HomeTab.Sessions -> if (sessions.size > 1) GroupSortActions(
+                    if (tab == HomeTab.Sessions && sessions.size > 1 && query == null) {
+                        GroupSortActions(
                             groupBy = sessionGroupBy,
                             groupOptions = listOf(GroupBy.NONE, GroupBy.HOST, GroupBy.PROJECT),
                             onGroupBy = onSessionGroupBy,
@@ -205,7 +214,14 @@ fun HomeScreen(
                             sortOptions = listOf(SortBy.CREATED, SortBy.UPDATED, SortBy.MANUAL),
                             onSortBy = onSessionSortBy,
                         )
-                        HomeTab.Settings -> {}
+                    }
+                    if (query != null || (tab == HomeTab.Connections && hosts.size > 1 && !credentialsUnreadable) ||
+                        (tab == HomeTab.Sessions && sessions.size > 1)) {
+                        IconButton(onClick = { query = if (query == null) "" else null }) {
+                            Icon(if (query == null) Icons.Filled.Search else Icons.Filled.Close,
+                                stringResource(if (query != null) R.string.action_close else if (tab == HomeTab.Connections)
+                                    R.string.search_hosts else R.string.search_sessions))
+                        }
                     }
                 },
                 // 略压高度（默认 64 → 49，较原 56 再收约 1/8）扩大可见区；标题在栏内垂直居中，收窄自然把上/下间距平分。
@@ -229,18 +245,21 @@ fun HomeScreen(
             }
         },
         floatingActionButton = {
-            if (tab == HomeTab.Connections) {
-                FloatingActionButton(onClick = onAddHost) {
-                    Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.add_host))
-                }
+            if (tab == HomeTab.Connections && !credentialsUnreadable && query == null) {
+                ExtendedFloatingActionButton(
+                    onClick = onAddHost, icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text(stringResource(R.string.add_host)) },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                )
             }
         },
     ) { padding ->
         // 每页内容自己吃 Scaffold 的 padding（原来就是这么写的），所以 pager 本身不加内边距。
         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
             when (tabs[page]) {
-                HomeTab.Connections -> ConnectionsContent(padding, hosts, credentialsUnreadable, hostGroupOrder, hostCollapsedGroups, onToggleHostGroupCollapse, onReorderHostGroups, onReorderHosts, onEditHost, onOpenHostFiles, onDuplicateHost, { pendingDeleteHost = it }, onConnectHost)
-                HomeTab.Sessions -> SessionsContent(padding, sessions, sessionGroupBy, sessionSortBy, onSessionGroupBy, onSessionSortBy, sessionGroupOrder, sessionCollapsedGroups, onToggleSessionGroupCollapse, onReorderSessionGroups, onOpenSession, closeRequest, onDuplicateSession, onReorderSessions, onCloseEndedSessions)
+                HomeTab.Connections -> ConnectionsContent(padding, hosts, credentialsUnreadable, hostGroupOrder, hostCollapsedGroups, onToggleHostGroupCollapse, onReorderHostGroups, onReorderHosts, onEditHost, onOpenHostFiles, onDuplicateHost, { pendingDeleteHost = it }, onConnectHost, recentWorkLabel, onContinueLastWork, onNewConnection, query.takeIf { tab == HomeTab.Connections }, { query = it })
+                HomeTab.Sessions -> SessionsContent(padding, sessions, sessionGroupBy, sessionSortBy, onSessionGroupBy, onSessionSortBy, sessionGroupOrder, sessionCollapsedGroups, onToggleSessionGroupCollapse, onReorderSessionGroups, onOpenSession, closeRequest, onDuplicateSession, onReorderSessions, onCloseEndedSessions, query.takeIf { tab == HomeTab.Sessions }, { query = it })
                 HomeTab.Settings -> SettingsMenuContent(
                     padding, keyboardMode, updateInfo, onOpenAppearance, onOpenTerminalSettings, onOpenAbout,
                 )
@@ -260,19 +279,10 @@ fun HomeScreen(
     }
 
     pendingClose?.let { id ->
-        val pendingSession = sessions.firstOrNull { it.id == id }
-        val name = pendingSession?.displayTitle?.value.orEmpty()
-        ConfirmDialog(
-            title = stringResource(R.string.session_close),
-            // 按**名称**判定，与终端页一致：从选择器「新建」出来的会话在第一次刷新前
-            // remoteTmuxId 还是 null，只看 ID 会漏掉它，弹出的确认里就不会说明「远端 tmux 仍在跑」。
-            message = if (pendingSession?.remoteTmuxName?.value != null) {
-                stringResource(R.string.close_tmux_connection_confirm, name)
-            } else {
-                stringResource(R.string.close_connection_confirm, name)
-            },
-            confirmLabel = stringResource(R.string.action_close),
-            destructive = true,
+        val session = sessions.firstOrNull { it.id == id }
+        if (session == null) LaunchedEffect(id) { pendingClose = null }
+        else SessionExitDialog(
+            session,
             onConfirm = { pendingClose = null; onCloseSession(id) },
             onDismiss = { pendingClose = null },
         )
@@ -328,6 +338,8 @@ private fun ConnectionsContent(
     onDuplicate: (Host) -> Unit,
     onDelete: (Host) -> Unit,
     onConnect: (Host) -> Unit,
+    recentWorkLabel: String?, onContinueLastWork: () -> Unit, onNewConnection: (Host) -> Unit,
+    query: String?, onQuery: (String) -> Unit,
 ) {
     // 「读不出来」不能伪装成「一台都没有」——那会让用户以为数据没了，
     // 转头新建一条连接就把还在磁盘上的密文覆盖掉（写入已在 HostStore 侧挡住，这里负责说清楚）。
@@ -356,7 +368,38 @@ private fun ConnectionsContent(
     val orderedKeys = groupOrder.filter { it in present } + present.filter { it !in groupOrder }
     val hasNamedGroup = present.any { it != UNGROUPED_KEY }
 
-    Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal = 12.dp)) {
+        if (query != null) {
+            ListSearch(query, onQuery, stringResource(R.string.search_hosts), Modifier.padding(top = 12.dp))
+            val terms = query.searchTerms()
+            // Search spans collapsed groups. Never persist a filtered order.
+            val results = hosts.filter { host ->
+                terms.matchesFields(host.label, host.username, host.host, host.displayName, host.group,
+                    host.port.toString(), host.protocol, host.zmxSessionName)
+            }
+            if (results.isEmpty()) SearchEmpty()
+            LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(results, key = { it.id }) { host ->
+                    HostCard(host, { onConnect(host) }, { onEdit(host) }, { onFiles(host) }, { onDuplicate(host) },
+                        { onDelete(host) }, onNewConnection = { onNewConnection(host) })
+                }
+            }
+            return@Column
+        }
+        if (recentWorkLabel != null) {
+            Card(onClick = onContinueLastWork, modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Terminal, contentDescription = null)
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(stringResource(R.string.work_continue), style = MaterialTheme.typography.titleSmall)
+                        Text(recentWorkLabel, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                }
+            }
+        }
         if (!hasNamedGroup) {
             // 一台主机都没设分组 → 退化成无分组头的平铺列表，仍可长按拖动重排。
             ReorderableColumn(
@@ -364,9 +407,9 @@ private fun ConnectionsContent(
                 key = { it.id },
                 onReorder = onReorderHosts,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 12.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 92.dp),
             ) { host, dragging, handle ->
-                HostCard(host, { onConnect(host) }, { onEdit(host) }, { onFiles(host) }, { onDuplicate(host) }, { onDelete(host) }, dragHandle = handle, dragging = dragging)
+                HostCard(host, { onConnect(host) }, { onEdit(host) }, { onFiles(host) }, { onDuplicate(host) }, { onDelete(host) }, dragHandle = handle, dragging = dragging, onNewConnection = { onNewConnection(host) })
             }
         } else {
             val groups = orderedKeys.map { k -> ReorderGroup(k, hosts.filter { keyOf(it) == k }) }
@@ -381,7 +424,7 @@ private fun ConnectionsContent(
                     onReorderHosts(hosts.map { if (keyOf(it) == groupKey) iter.next() else it })
                 },
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 12.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 92.dp),
                 header = { key, dragging, handle ->
                     GroupHeaderRow(
                         name = if (key == UNGROUPED_KEY) stringResource(R.string.ungrouped) else key,
@@ -394,7 +437,7 @@ private fun ConnectionsContent(
                 },
             ) { host, dragging, handle ->
                 // 已按项目分组，分组头展示组名 → 卡片副标题尾部不再重复。
-                HostCard(host, { onConnect(host) }, { onEdit(host) }, { onFiles(host) }, { onDuplicate(host) }, { onDelete(host) }, showGroup = false, dragHandle = handle, dragging = dragging)
+                HostCard(host, { onConnect(host) }, { onEdit(host) }, { onFiles(host) }, { onDuplicate(host) }, { onDelete(host) }, showGroup = false, dragHandle = handle, dragging = dragging, onNewConnection = { onNewConnection(host) })
             }
         }
     }
@@ -560,6 +603,7 @@ private fun HostCard(
     showGroup: Boolean = true,
     dragHandle: Modifier? = null,
     dragging: Boolean = false,
+    onNewConnection: () -> Unit = onConnect,
 ) {
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -571,34 +615,45 @@ private fun HostCard(
         elevation = if (dragging) CardDefaults.cardElevation(defaultElevation = 6.dp) else CardDefaults.cardElevation(),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = if (dragHandle != null) 4.dp else 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, top = 13.dp, bottom = 13.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (dragHandle != null) {
-                Box(modifier = dragHandle) {
-                    Icon(
-                        Icons.Filled.DragHandle,
-                        contentDescription = stringResource(R.string.drag_to_reorder),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    )
-                }
+            Box(
+                (dragHandle ?: Modifier).size(40.dp).clip(MokeShapes.card)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Dns,
+                    contentDescription = if (dragHandle != null) stringResource(R.string.drag_to_reorder) else null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(22.dp))
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f).padding(start = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        host.displayName.ifBlank { stringResource(R.string.unnamed) },
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                        host.label.ifBlank { host.host }.ifBlank { stringResource(R.string.unnamed) },
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     ProtocolBadge(host.useMosh)
                 }
-                Text(
-                    "${host.username}@${host.host}:${host.port}" +
-                        (if (host.group.isNotBlank() && showGroup) "  · ${host.group}" else ""),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = MokeMono,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val address = if (host.label.isBlank()) host.username else "${host.username}@${host.host}"
+                    Text(
+                        address, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
+                        fontFamily = MokeMono, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        if (host.label.isBlank()) "  ·  " + stringResource(R.string.host_port_label, host.port) else ":${host.port}",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                if (showGroup && host.group.isNotBlank()) Text(
+                    host.group, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
             Box {
@@ -606,6 +661,11 @@ private fun HostCard(
                     Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.work_new_connection)) },
+                        leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                        onClick = { menuOpen = false; onNewConnection() },
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.host_edit)) },
                         leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
@@ -689,6 +749,7 @@ private fun SessionsContent(
     onDuplicate: (String) -> Unit,
     onReorder: (List<String>) -> Unit,
     onCloseEnded: () -> Unit,
+    query: String?, onQuery: (String) -> Unit,
 ) {
     if (sessions.isEmpty()) {
         EmptyState(
@@ -697,6 +758,25 @@ private fun SessionsContent(
             title = stringResource(R.string.empty_sessions_title),
             hint = stringResource(R.string.empty_sessions_hint),
         )
+        return
+    }
+    if (query != null) {
+        val terms = query.searchTerms()
+        val matches = sessions.filter { ts ->
+            val title by ts.displayTitle.collectAsState()
+            val name by ts.remoteZmxName.collectAsState()
+            terms.matchesFields(title, name, ts.host.displayName, ts.host.host, ts.host.group, ts.host.username)
+        }
+        Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal = 12.dp)) {
+            ListSearch(query, onQuery, stringResource(R.string.search_sessions), Modifier.padding(top = 12.dp))
+            if (matches.isEmpty()) SearchEmpty()
+            LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(if (sortBy == SortBy.MANUAL) matches else matches.sortedWith(sessionComparator(sortBy)), key = { it.id }) { ts ->
+                    SessionCard(ts, { onOpen(ts.id) }, { onClose(ts.id) }, { onDuplicate(ts.id) })
+                }
+            }
+        }
         return
     }
     // 会话所属分组的键（按当前分组维度）。
@@ -712,7 +792,7 @@ private fun SessionsContent(
     // 攒到四五条时清理成本比逐条关闭还高，所以有一条就给一个一次清空的入口。
     val endedCount = sessions.count { !it.alive.collectAsState().value }
     var confirmClearEnded by remember { mutableStateOf(false) }
-    Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal = 12.dp)) {
         if (endedCount > 0) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -815,6 +895,10 @@ private fun SessionCard(
 ) {
     val title by ts.displayTitle.collectAsState()
     val alive by ts.alive.collectAsState()
+    val connected by ts.connected.collectAsState()
+    val zmxName by ts.remoteZmxName.collectAsState()
+    val zmxRunning by ts.remoteZmxRunning.collectAsState()
+    val tmuxName by ts.remoteTmuxName.collectAsState()
     val latencyMs by ts.latency.collectAsState()
     var showTitleDialog by remember { mutableStateOf(false) }
     Box {
@@ -871,19 +955,37 @@ private fun SessionCard(
                         )
                         ProtocolBadge(ts.host.useMosh)
                         when {
-                            !alive -> Text("· " + stringResource(R.string.session_ended_short), fontFamily = MokeMono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            !alive -> Text("· " + stringResource(
+                                if ((zmxName != null && zmxRunning != false) || tmuxName != null)
+                                    R.string.session_disconnected_short else R.string.session_ended_short),
+                                fontFamily = MokeMono, fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            !connected -> Text("· " + stringResource(R.string.connection_connecting),
+                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                             latencyMs != null -> Text("· $latencyMs ms", fontFamily = MokeMono, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = latencyColor(latencyMs!!), maxLines = 1)
                             !ts.host.useMosh -> Text("· …", fontFamily = MokeMono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                             else -> {}
                         }
                     }
                 }
-                // 复制：用同一主机再开一个独立会话（新连接，非克隆 live 状态）；沿用标题并加不重复标记。
-                IconButton(onClick = onDuplicate) {
-                    Icon(Icons.Filled.ContentCopy, contentDescription = stringResource(R.string.duplicate_session), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_session), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box {
+                    var expanded by remember { mutableStateOf(false) }
+                    IconButton(onClick = { expanded = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    DropdownMenu(expanded, { expanded = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.session_set_title)) },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = { expanded = false; showTitleDialog = true })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.duplicate_session)) },
+                            leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
+                            onClick = { expanded = false; onDuplicate() })
+                        HorizontalDivider()
+                        DropdownMenuItem(text = { Text(stringResource(sessionExit(alive, zmxName, zmxRunning, tmuxName).label)) },
+                            leadingIcon = { Icon(Icons.Filled.Close, null) },
+                            onClick = { expanded = false; onClose() })
+                    }
                 }
             }
         }

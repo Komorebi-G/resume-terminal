@@ -14,8 +14,12 @@ import com.briqt.moke.R
 import com.briqt.moke.localized
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 
@@ -32,23 +36,27 @@ class MokeSessionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
         val sessions = (application as MokeApplication).sessions
-        // 会话数变化即刷新通知；归零即停服。
-        sessions.sessions.onEach { list ->
-            if (list.isEmpty()) {
+        // Disconnected local records remain available for reconnecting, but do not need a foreground service.
+        sessions.sessions.flatMapLatest { list ->
+            if (list.isEmpty()) flowOf(0)
+            else combine(list.map { it.alive }) { alive -> alive.count { it } }
+        }.onEach { count ->
+            if (count == 0 && started) {
                 stopForegroundCompat()
                 stopSelf()
             } else if (started) {
-                notificationManager().notify(NOTIF_ID, buildNotification(list.size))
+                notificationManager().notify(NOTIF_ID, buildNotification(count))
             }
         }.launchIn(scope)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val count = (application as MokeApplication).sessions.sessions.value.size
+        val count = (application as MokeApplication).sessions.sessions.value.count { it.alive.value }
         startForeground(NOTIF_ID, buildNotification(count.coerceAtLeast(1)))
         started = true
         if (count == 0) {
@@ -67,7 +75,7 @@ class MokeSessionService : Service() {
     private fun buildNotification(count: Int) =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Moke")
+            .setContentTitle(localized(R.string.app_name))
             .setContentText(localized(R.string.notif_sessions_active, count))
             .setOngoing(true)
             .setShowWhen(false)

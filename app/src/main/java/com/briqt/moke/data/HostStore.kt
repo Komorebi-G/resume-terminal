@@ -70,36 +70,47 @@ class HostStore(private val context: Context) {
         return written
     }
 
-    suspend fun upsert(host: Host, current: List<Host>): Boolean {
+    suspend fun upsert(host: Host): Boolean = mutate { current ->
         val idx = current.indexOfFirst { it.id == host.id }
-        val next = current.toMutableList()
-        if (idx >= 0) next[idx] = host else next.add(host)
-        return save(next)
+        current.toMutableList().also { next ->
+            if (idx >= 0) next[idx] = host else next.add(host)
+        }
     }
 
     /**
      * 只改一条记录的若干字段，**读-改-写在同一个 DataStore 事务里完成**。
      *
-     * [upsert] 需要调用方交出"整张表 + 整条记录"，于是有两种丢改动的方式：调用方手里的记录是旧快照
-     * （会话持有的 Host 是打开那一刻的），或两个写入并发各拿到旧列表。最近连接时间、tmux 会话名
-     * 这类"顺手记一下"的字段一律走这里，避免顺手把用户的编辑抹掉。
+     * [upsert] 用于用户编辑整条记录；会话持有的 Host 却是打开那一刻的快照。
+     * 最近连接时间、持久终端名称这类只改一个字段的操作走这里，避免把后续用户编辑抹掉。
      *
      * @return 是否真的落盘；false = 记录不存在，或被 [save] 的两条硬规则挡下。
      */
-    suspend fun update(id: String, transform: (Host) -> Host): Boolean {
+    suspend fun update(id: String, transform: (Host) -> Host): Boolean =
+        mutate { updateHostIn(it, id, transform) }
+
+    suspend fun delete(host: Host): Boolean = mutate { current ->
+        current.filterNot { it.id == host.id }
+    }
+
+    /** A drag gesture changes order only; edits and newly added entries remain intact. */
+    suspend fun reorder(ids: List<String>): Boolean = mutate { current ->
+        val byId = current.associateBy { it.id }
+        val ordered = ids.distinct().mapNotNull { byId[it] }
+        ordered + current.filterNot { it.id in ids }
+    }
+
+    /** Read the latest list inside the write transaction so concurrent mutations cannot lose hosts. */
+    private suspend fun mutate(transform: (List<Host>) -> List<Host>?): Boolean {
         var written = false
         context.dataStore.edit { prefs ->
             val current = decode(prefs[key])
             if (current.unreadable) return@edit
-            val next = updateHostIn(parse(current.json), id, transform) ?: return@edit
+            val next = transform(parse(current.json)) ?: return@edit
             prefs[key] = encode(next) ?: return@edit
             written = true
         }
         return written
     }
-
-    suspend fun delete(host: Host, current: List<Host>): Boolean =
-        save(current.filterNot { it.id == host.id })
 
     private fun parse(json: String): List<Host> = runCatching {
         val arr = JSONArray(json)

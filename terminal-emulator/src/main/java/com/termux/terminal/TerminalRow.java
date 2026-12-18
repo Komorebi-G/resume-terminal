@@ -47,6 +47,8 @@ public final class TerminalRow {
     boolean mLineWrap;
     /** The style bits of each cell in the row. See {@link TextStyle}. */
     final long[] mStyle;
+    /** Changes only with text or cell styles; renderers can reuse an unchanged row. */
+    private long mContentVersion;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
     boolean mHasNonOneWidthOrSurrogateChars;
 
@@ -65,6 +67,9 @@ public final class TerminalRow {
         final int x2 = line.findStartOfColumn(sourceX2);
         boolean startingFromSecondHalfOfWideChar = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
         final char[] sourceChars = (this == line) ? Arrays.copyOf(line.mText, line.mText.length) : line.mText;
+        // An overlapping rightward copy overwrites source cells before reaching
+        // them. Preserve styles as well as text (insert-character/TUI updates).
+        final long[] sourceStyles = (this == line) ? line.mStyle.clone() : line.mStyle;
         int latestNonCombiningWidth = 0;
         for (int i = x1; i < x2; i++) {
             char sourceChar = sourceChars[i];
@@ -80,7 +85,7 @@ public final class TerminalRow {
                 sourceX1 += latestNonCombiningWidth;
                 latestNonCombiningWidth = w;
             }
-            setChar(destinationX, codePoint, line.getStyle(sourceX1));
+            setChar(destinationX, codePoint, sourceStyles[sourceX1]);
         }
     }
 
@@ -142,6 +147,7 @@ public final class TerminalRow {
     }
 
     public void clear(long style) {
+        mContentVersion++;
         Arrays.fill(mText, ' ');
         Arrays.fill(mStyle, style);
         mSpaceUsed = (short) mColumns;
@@ -154,6 +160,7 @@ public final class TerminalRow {
             throw new IllegalArgumentException("TerminalRow.setChar(): columnToSet=" + columnToSet + ", codePoint=" + codePoint + ", style=" + style);
 
         mStyle[columnToSet] = style;
+        mContentVersion++;
 
         final int newCodePointDisplayWidth = WcWidth.width(codePoint);
 
@@ -278,6 +285,15 @@ public final class TerminalRow {
 
     public final long getStyle(int column) {
         return mStyle[column];
+    }
+
+    public long getContentVersion() {
+        return mContentVersion;
+    }
+
+    void setStyle(int column, long style) {
+        mStyle[column] = style;
+        mContentVersion++;
     }
 
 }

@@ -5,7 +5,9 @@ import com.briqt.moke.data.Host
 import com.briqt.moke.terminal.SshConnector
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.sftp.SFTPException
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -57,21 +59,37 @@ class SftpSession(
         return n
     }
 
-    private var conn: SshConnector.Connected? = null
-    private var sftp: SFTPClient? = null
+    private val lifecycleLock = Any()
+    @Volatile private var conn: SshConnector.Connected? = null
+    @Volatile private var sftp: SFTPClient? = null
     @Volatile private var closed = false
 
     /** 首次使用时才建连（打开文件页即连，失败有明确报错）。 */
     private fun client(): SFTPClient {
-        check(!closed) { "session closed" }
-        sftp?.let { return it }
+        synchronized(lifecycleLock) {
+            check(!closed) { "session closed" }
+            sftp?.let { return it }
+        }
         val connector = SshConnector(appContext) { notice = it }
         val c = connector.connect(host, jumpHost, heartbeat = true)
         // 心跳间隔必须显式给：只设 KeepAliveProvider.HEARTBEAT 而不给间隔等于没开，
         // 浏览连接会在用户看着列表发呆几分钟后被中间设备静默掐断（真机实测）。
         runCatching { c.client.connection.keepAlive.keepAliveInterval = 30 }
-        conn = c
-        return c.client.newSFTPClient().also { sftp = it }
+        var opened: SFTPClient? = null
+        try {
+            val ready = c.client.newSFTPClient()
+            opened = ready
+            synchronized(lifecycleLock) {
+                check(!closed) { "session closed" }
+                conn = c
+                sftp = ready
+            }
+            return ready
+        } catch (t: Throwable) {
+            c.close()
+            runCatching { opened?.close() }
+            throw t
+        }
     }
 
     /**
@@ -84,11 +102,14 @@ class SftpSession(
     private fun <T> withReconnect(block: (SFTPClient) -> T): T = try {
         block(client())
     } catch (t: Throwable) {
-        if (closed) throw t
-        runCatching { sftp?.close() }
-        runCatching { conn?.close() }
-        sftp = null
-        conn = null
+        // A server's definite response (missing file, permissions, etc.) is
+        // not a broken connection and must not be retried as a new handshake.
+        if (closed || t is SFTPException && t.statusCode !in connectionFailures) throw t
+        val previous = synchronized(lifecycleLock) {
+            (sftp to conn).also { sftp = null; conn = null }
+        }
+        runCatching { previous.second?.close() }
+        runCatching { previous.first?.close() }
         block(client())
     }
 
@@ -117,14 +138,29 @@ class SftpSession(
     private fun statType(path: String): Boolean =
         client().stat(path).mode.type == FileMode.Type.DIRECTORY
 
-    fun stat(path: String): RemoteStat? = runCatching {
+    fun stat(path: String): RemoteStat? = statOrMissing {
         withReconnect {
             val a = it.stat(path)
             RemoteStat(a.size, a.mtime, a.mode.type == FileMode.Type.DIRECTORY)
         }
-    }.getOrNull()
+    }
 
     fun mkdir(path: String) = withReconnect { it.mkdir(path) }
+
+    /** Size alone cannot identify a partial upload; compare its bytes before appending. */
+    fun matchesUploadPrefix(source: InputStream, remote: String, bytes: Long, cancelled: () -> Boolean): Boolean = try {
+        client().open(remote, EnumSet.of(OpenMode.READ)).use { file ->
+            uploadPrefixMatches(source, bytes, cancelled) { position, buffer, offset, count ->
+                file.read(position, buffer, offset, count)
+            }
+        }
+    } catch (e: SFTPException) {
+        // Write-only drop folders cannot verify an old prefix. A full upload is
+        // safe there; network failures still fail and wait for an explicit retry.
+        if (e.statusCode == Response.StatusCode.PERMISSION_DENIED ||
+            e.statusCode == Response.StatusCode.NO_SUCH_FILE || e.statusCode == Response.StatusCode.NO_SUCH_PATH) false
+        else throw e
+    }
 
     /**
      * 下载 [remote] 到 [sink]，从 [offset] 字节处开始（续传）。
@@ -139,6 +175,7 @@ class SftpSession(
         onProgress: (Long) -> Unit,
         cancelled: () -> Boolean,
     ): Long {
+        if (cancelled()) return offset
         client().open(remote, EnumSet.of(OpenMode.READ)).use { file ->
             val buf = ByteArray(BUFFER)
             var pos = offset
@@ -168,6 +205,7 @@ class SftpSession(
         onProgress: (Long) -> Unit,
         cancelled: () -> Boolean,
     ): Long {
+        if (cancelled()) return offset
         val modes = if (offset > 0L) {
             EnumSet.of(OpenMode.WRITE, OpenMode.CREAT)
         } else {
@@ -189,11 +227,12 @@ class SftpSession(
     }
 
     override fun close() {
-        closed = true
-        runCatching { sftp?.close() }
-        runCatching { conn?.close() }
-        sftp = null
-        conn = null
+        val previous = synchronized(lifecycleLock) {
+            closed = true
+            (sftp to conn).also { sftp = null; conn = null }
+        }
+        runCatching { previous.second?.close() }
+        runCatching { previous.first?.close() }
     }
 
     private fun permissionsOf(mode: FileMode): String = runCatching {
@@ -208,7 +247,54 @@ class SftpSession(
     }.getOrDefault("")
 
     companion object {
+        private val connectionFailures = setOf(
+            Response.StatusCode.UNKNOWN, Response.StatusCode.NO_CONNECTION,
+            Response.StatusCode.CONNECITON_LOST,
+        )
         /** 32KB：SFTP 单包上限通常 32KB 附近，再大不会更快，但内存占用要控住（v0.1.16 OOM 的教训）。 */
         const val BUFFER = 32 * 1024
     }
+}
+
+/** A failed permission/network probe must never mean "safe to overwrite". */
+internal fun <T> statOrMissing(stat: () -> T): T? = try {
+    stat()
+} catch (e: SFTPException) {
+    if (e.statusCode == Response.StatusCode.NO_SUCH_FILE || e.statusCode == Response.StatusCode.NO_SUCH_PATH) null
+    else throw e
+}
+
+internal fun uploadPrefixMatches(
+    source: InputStream,
+    bytes: Long,
+    cancelled: () -> Boolean,
+    remoteRead: (Long, ByteArray, Int, Int) -> Int,
+): Boolean {
+    val local = ByteArray(SftpSession.BUFFER)
+    val remote = ByteArray(local.size)
+    var position = 0L
+    while (position < bytes) {
+        if (cancelled()) return false
+        val count = minOf(local.size.toLong(), bytes - position).toInt()
+        var copied = 0
+        while (copied < count) {
+            val read = source.read(local, copied, count - copied)
+            if (read < 0) return false
+            if (read == 0) {
+                val byte = source.read()
+                if (byte < 0) return false
+                local[copied++] = byte.toByte()
+            } else copied += read
+        }
+        copied = 0
+        while (copied < count) {
+            if (cancelled()) return false
+            val read = remoteRead(position + copied, remote, copied, count - copied)
+            if (read <= 0) return false
+            copied += read
+        }
+        for (index in 0 until count) if (local[index] != remote[index]) return false
+        position += count
+    }
+    return true
 }

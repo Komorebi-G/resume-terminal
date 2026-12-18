@@ -39,14 +39,24 @@
     <string name="zmx_empty">还没有持久终端</string>
     <string name="zmx_name_hint">终端名称</string>
     <string name="zmx_checking">正在读取终端…</string>
-    <string name="zmx_not_installed">配套程序尚不可用。可以继续使用临时 shell，也可以安装后新建持久终端。</string>
-    <string name="zmx_install_scope">适用于 Linux x86_64 / ARM64。从 zmx.sh 下载并校验 zmx 0.8.1，安装到当前 SSH 用户目录，并添加 ~/.local/bin/remote-work。无需 sudo；当前 shell 仍是临时的。</string>
+    <string name="zmx_not_installed">尚未安装持久终端</string>
+    <string name="zmx_install_scope">只安装到当前账户的 ~/.local 目录，添加 remote-work 命令。无需 sudo，不会更改登录配置或接管当前 shell。</string>
     <string name="zmx_install">安装并启用</string>
+    <string name="zmx_update">更新配套程序</string>
+    <string name="zmx_update_required">请更新主机配套，启用单设备使用和接管确认。正在运行的任务会保留。</string>
+    <string name="zmx_title_update_required">更新主机配套后，重新进入电脑终端即可记录用途标题。正在运行的任务会保留。</string>
+    <string name="zmx_takeover_title">终端正在使用</string>
+    <string name="zmx_takeover_body">“%1$s”正在 %2$s 上使用。接管后，旧设备会断开，任务继续运行。</string>
+    <string name="zmx_takeover">接管</string>
+    <string name="zmx_choose_other">不接管，选其他终端</string>
+    <string name="session_disconnected_short">已断开</string>
+    <string name="zmx_remote_ended">远端终端已结束</string>
+    <string name="zmx_taken_by">[已被 %1$s 接管，任务仍在运行]</string>
     <string name="zmx_installing">正在安装配套程序…可以继续使用 shell。</string>
-    <string name="zmx_install_success">配套已就绪。请在下面新建持久终端；当前临时 shell 及其中的程序保持原样。电脑端可用 ~/.local/bin/remote-work 项目名。</string>
-    <string name="zmx_install_system">自动安装仅支持 Linux；这台主机可以继续使用临时 shell。</string>
-    <string name="zmx_install_architecture">自动安装支持 x86_64 和 ARM64；其他架构需要手动安装对应版本的 zmx。</string>
-    <string name="zmx_install_dependency">主机缺少必要命令。请在电脑端安装下面提示的命令，然后重试。</string>
+    <string name="zmx_install_success">已就绪。可在上方新建持久终端，当前 shell 中的程序会保留。</string>
+    <string name="zmx_install_system">自动安装仅支持 Linux，其他系统仍可通过普通 SSH 连接。</string>
+    <string name="zmx_install_architecture">自动安装支持 x86_64 和 ARM64，其他架构请手动安装对应版本。</string>
+    <string name="zmx_install_dependency">缺少必要工具，请在主机上补齐后重试。</string>
     <string name="zmx_install_write">SSH 用户无法写入安装目录。请检查目录权限、剩余空间和挂载选项后重试。</string>
     <string name="zmx_install_conflict">主机上已有其他 remote-work 命令。请先改名或手动安装配套，避免覆盖。</string>
     <string name="zmx_install_download">下载失败。请检查主机联网、DNS、代理和 CA 证书后重试。</string>
@@ -54,7 +64,7 @@
     <string name="zmx_runtime_error">zmx 无法正常运行。请检查二进制兼容性、noexec 挂载限制和终端目录权限。</string>
     <string name="zmx_install_failed">安装未完成，或 SSH 返回结果丢失。请先刷新确认是否已装好，必要时重试；临时 shell 仍可使用。</string>
     <string name="zmx_keep_plain_shell">继续使用临时 shell</string>
-    <string name="zmx_plain_hint">当前为临时 shell，断线后可能丢失工作现场。</string>
+    <string name="zmx_plain_hint">当前为临时 shell，断开后程序可能退出。</string>
     <string name="zmx_setup">配置持久终端</string>
     <string name="zmx_control_unavailable">无法读取远端终端，请检查连接后重试。</string>
     <string name="zmx_invalid_response">无法识别远端 zmx 的返回结果。</string>
@@ -64,7 +74,7 @@
     <string name="zmx_stop">关闭</string>
     <string name="zmx_picker_prompt">接着使用电脑或手机上的终端，也可以新建一个。</string>
     <string name="zmx_plain_shell">打开临时 shell</string>
-    <string name="zmx_disconnected">连接已结束，可从持久终端列表重进。</string>
+    <string name="zmx_disconnected">手机连接已断开</string>
     <string name="close_zmx_connection_confirm">断开「%1$s」？如持久终端仍在运行，可从列表重新进入。</string>
     <string name="zmx_client_count">%1$d 台设备已连接</string>
     <string name="tmux_new">新建会话</string>
@@ -121,9 +131,8 @@
     <!-- 会话 -->
     <string name="empty_sessions_title">暂无会话</string>
     <string name="empty_sessions_hint">在「连接」里选择一台主机开始</string>
-    <string name="sessions_clear_ended">清理已结束 (%1$d)</string>
+    <string name="sessions_clear_ended">清理断开的连接 (%1$d)</string>
     <string name="session_ended_short">已结束</string>
-    <string name="close_session">关闭会话</string>
     <string name="duplicate_session">复制会话</string>
     <string name="session_set_title">修改标题</string>
     <string name="session_title_hint">自定义标题（留空则恢复动态标题）</string>
@@ -218,7 +227,6 @@
     <string name="composer_field">输入命令或提问</string>
     <string name="composer_clear">清空</string>
     <string name="composer_send">发送</string>
-    <string name="composer_send_enter">发送并回车</string>
 
     <!-- 外观 -->
     <string name="section_font">字体</string>
@@ -328,6 +336,7 @@
     <string name="files_transfer_queued">排队中</string>
     <string name="transfer_interrupted">已中断——应用被系统停止</string>
     <string name="transfer_host_gone">这个连接已经不存在了</string>
+    <string name="transfer_destination_changed">连接目标已改变，请重新选择文件后传输到新目标。</string>
     <string name="transfer_remote_missing">远端文件已不存在</string>
     <string name="transfer_local_unwritable">无法写入本地文件</string>
     <string name="transfer_local_unreadable">无法读取本地文件</string>
@@ -346,7 +355,7 @@
     <string name="hostkey_changed">⚠️ 主机密钥已变更！\n  记录: %1$s\n  当前: %2$s\n可能存在中间人攻击，已拒绝连接。若确认服务器换过密钥，请到该连接的编辑页点「清除已保存的主机指纹」后重连（删除并重建连接不会清除指纹）。</string>
     <string name="hostkey_rejected">未信任 %1$s 的主机密钥，已中止连接。</string>
     <string name="hostkey_confirm_title">信任这台主机？</string>
-    <string name="hostkey_confirm_body">第一次连接 %1$s。信任之前请先和服务器上的指纹核对——在服务器上执行：\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n一旦信错，持有那把密钥的人从此就能看到这个会话里的一切。</string>
+    <string name="hostkey_confirm_body">首次连接 %1$s。请通过可信终端或主机管理员核对以下指纹，完全一致后再信任。</string>
     <string name="hostkey_confirm_trust">信任</string>
     <string name="menu_auto_trust_hostkey">首次连接自动信任新主机</string>
     <string name="menu_auto_trust_hostkey_sub">关闭时，第一次连接新主机会先把指纹摆出来让你确认；打开则静默记录指纹——首连若被中间人截住不会有任何提示。两种情况下，指纹变更都一律拒绝。</string>
@@ -380,7 +389,6 @@
     <!-- 关闭会话二次确认 -->
     <string name="menu_confirm_close">关闭前二次确认</string>
     <string name="menu_confirm_close_sub">结束会话前再问一次</string>
-    <string name="session_close">关闭会话</string>
     <string name="close_connection_confirm">结束「%1$s」？其中正在运行的内容会一并终止。</string>
 
     <!-- 凭据显隐 -->
@@ -453,7 +461,7 @@
     <string name="term_connect_failed">[连接失败: %1$s]</string>
     <string name="term_session_ended">[会话结束]</string>
     <string name="term_left_tmux">[已离开 tmux]</string>
-    <string name="term_left_zmx">[已离开持久终端]</string>
+    <string name="term_left_zmx">[已断开持久终端连接]</string>
     <string name="term_session_ended_code">[会话结束 (code %1$d)]</string>
     <string name="term_session_ended_signal">[会话结束 (signal %1$d)]</string>
     <string name="font_no_url">该字体没有下载地址</string>
@@ -465,8 +473,8 @@
     <string name="host_delete_title">删除主机</string>
     <string name="host_delete_confirm">删除「%1$s」？
 保存的密码 / 私钥和主机指纹会一并删除，无法恢复。</string>
-    <string name="sessions_clear_ended_title">清理已结束会话</string>
-    <string name="sessions_clear_ended_confirm">清理 %1$d 个已结束的会话？它们的终端输出会一并丢弃。</string>
+    <string name="sessions_clear_ended_title">清理断开的连接</string>
+    <string name="sessions_clear_ended_confirm">清理 %1$d 个断开的连接记录？手机上已接收的终端输出会一并丢弃，远端任务不受影响。</string>
     <string name="action_clear">清理</string>
     <string name="font_delete_title">删除字体</string>
     <string name="font_delete_confirm">删除「%1$s」？之后要用需重新下载或导入。</string>
@@ -481,23 +489,21 @@
     <string name="fwd_title">端口转发</string>
     <string name="fwd_add">添加</string>
     <string name="fwd_add_title">添加端口转发</string>
-    <string name="fwd_hint">把远端机器上的端口转到手机本机，再用浏览器访问——适合查看远端 dev server 之类没有公网地址的服务。只监听手机本机，局域网里的其他设备访问不到。</string>
-    <string name="fwd_empty">还没有转发。点「添加」，或在终端里点一下 localhost 链接。</string>
-    <string name="fwd_connecting">远端 %1$d · 正在建立…</string>
+    <string name="fwd_hint">只监听本机。固定规则仍会生效。</string>
+    <string name="fwd_empty">还没有转发。点“添加”指定远端端口。</string>
     <string name="fwd_row_remote">远端 %1$d</string>
-    <string name="fwd_failed">已断开</string>
+    <string name="fwd_failed">未能监听</string>
     <string name="fwd_copy_address">复制地址</string>
     <string name="fwd_stop">停止</string>
     <string name="fwd_remote_port">远端端口</string>
     <string name="fwd_local_port">本机端口（可选）</string>
-    <string name="fwd_local_port_hint">留空自动分配</string>
-    <string name="fwd_local_port_invalid">请输入 1024–65535，或留空</string>
+    <string name="fwd_local_port_hint">留空优先使用同号端口。填写后只使用指定端口。</string>
     <string name="fwd_open_failed">转发失败：无法建立到远端 %1$d 端口的转发</string>
     <string name="link_forward_open">转发并打开</string>
     <string name="menu_port_forward">端口转发</string>
-    <string name="field_forward_ports">连接后自动转发的端口（可选）</string>
-    <string name="field_forward_ports_hint">如 5173, 8080；连上后自动建好，可在终端的端口转发面板里查看</string>
-    <string name="field_forward_ports_invalid">无法识别：%1$s</string>
+    <string name="field_forward_ports">固定转发</string>
+    <string name="field_forward_ports_hint">例如 3000, 8080:18080。冒号后为指定的本机端口。</string>
+    <string name="field_forward_ports_invalid">无效或重复的规则  %1$s</string>
     <!-- 终端提醒 -->
     <string name="alert_bell">终端响铃了</string>
     <string name="alert_channel_name">终端提醒</string>
@@ -507,7 +513,7 @@
     <string name="composer_prompt">多行提问 / 长文本</string>
     <string name="composer_command_mode">切回单行命令</string>
     <string name="composer_multiline_mode">展开多行输入</string>
-    <string name="composer_multiline_hint">换行编辑 · 箭头发送并回车</string>
+    <string name="composer_multiline_hint">换行编辑 · 箭头发送内容</string>
 
     <string name="quick_shortcut_configure">常用键：%1$s · 更换</string>
     <string name="quick_shortcut_title">选择常用键</string>
@@ -518,4 +524,84 @@
     <string name="command_restore_draft">草稿已保留 · 恢复</string>
     <string name="command_draft_busy">已有一份保留的草稿，请先发送或清空当前输入，再切换命令。</string>
     <string name="quick_shortcut_scroll_hint">上下滑动查看更多选项</string>
+
+    <!-- Resume Terminal interaction improvements -->
+    <string name="composer_local_draft">本地草稿 · 发送只输入</string>
+    <string name="composer_draft_saved">有未发送草稿</string>
+    <string name="composer_wait_connection">连接恢复后再发送</string>
+    <string name="connection_connecting">连接中</string>
+    <string name="connection_ready">已连接</string>
+    <string name="reader_open">阅读历史</string>
+    <string name="reader_title">历史阅读</string>
+    <string name="reader_live">返回实时终端</string>
+    <string name="reader_copy_all">复制全部历史</string>
+    <string name="reader_refresh">更新阅读内容</string>
+    <string name="reader_search">查找已接收的历史</string>
+    <string name="reader_clear_search">清除查找</string>
+    <string name="reader_snapshot_hint">已接收的历史 · 阅读时保持不动</string>
+    <string name="reader_match_count">%1$d / %2$d 处匹配行</string>
+    <string name="reader_previous">上一处</string>
+    <string name="reader_next">下一处</string>
+    <string name="keys_compact">快捷键切换为一排</string>
+    <string name="keys_full">快捷键切换为两排</string>
+    <string name="work_continue">继续上次工作</string>
+    <string name="work_new_connection">新建连接</string>
+    <string name="host_more_options">更多连接选项</string>
+    <string name="host_less_options">收起更多选项</string>
+    <string name="host_save_connect">保存并连接</string>
+    <string name="field_discover_ports">开发服务</string>
+    <string name="field_ignored_ports">自动发现时忽略的端口</string>
+    <string name="field_ignored_ports_hint">多个远端端口用逗号分隔。固定和手动转发优先。</string>
+    <string name="fwd_discovery_active">每 5 秒发现服务。停止后本次连接不会自动重加。</string>
+    <string name="fwd_discovery_unavailable">自动发现不可用，需要 Linux 和 Python 3。仍可手动添加。</string>
+    <string name="search_hosts">搜索名称、地址或分组</string>
+    <string name="search_sessions">搜索会话或主机</string>
+    <string name="search_terminals">搜索名称、标题或目录</string>
+    <string name="search_none">没有匹配项</string>
+    <string name="search_clear">清空搜索</string>
+    <string name="host_port_invalid">请输入 1–65535 之间的端口</string>
+    <string name="host_connection_settings">连接选项</string>
+    <string name="host_forward_settings">端口转发</string>
+    <string name="host_port_label">端口 %1$d</string>
+    <string name="zmx_busy_short">使用中</string>
+    <string name="zmx_name_rules">最长 64 字节，不含斜线或控制字符，不能以短横线开头。</string>
+    <string name="zmx_name_taken">已有同名终端，请从列表进入。</string>
+    <string name="zmx_end_action">结束终端</string>
+    <string name="zmx_disconnect_action">断开连接</string>
+    <string name="zmx_session_hint">主机上的任务会在断开后继续运行。</string>
+    <string name="zmx_name_required">终端名称不能为空</string>
+    <string name="session_remove">移除记录</string>
+    <string name="session_remove_confirm">从手机移除「%1$s」和已接收的输出？远端任务不受影响。</string>
+    <string name="fwd_mode_auto">自动转发</string>
+    <string name="fwd_mode_list">仅列出服务</string>
+    <string name="fwd_mode_off">关闭发现</string>
+    <string name="fwd_in_use">端口已占用或不可用，请更换或留空。</string>
+    <string name="fwd_offline">连接主机后即可转发。</string>
+    <string name="fwd_paused">转发已暂停，本机端口已释放。</string>
+    <string name="fwd_remote_error">远端连接失败，请检查服务和 SSH 转发权限。</string>
+    <string name="fwd_pause">暂停全部</string>
+    <string name="fwd_resume">恢复转发</string>
+    <string name="fwd_shared">此主机的 %1$d 个在线终端共用转发。</string>
+    <string name="fwd_save_failed">未能保存到主机设置，请检查主机是否已更改。</string>
+    <string name="fwd_restart">重新转发</string>
+    <string name="fwd_stopped">已停止</string>
+    <string name="fwd_unknown">未识别进程</string>
+    <string name="fwd_forward">转发</string>
+    <string name="fwd_fixed">固定</string>
+    <string name="fwd_manual">本次手动</string>
+    <string name="fwd_edit">修改转发</string>
+    <string name="fwd_fallback">同号端口不可用，已自动分配。</string>
+    <string name="fwd_duplicate">已有这个远端端口，请从列表修改。</string>
+    <string name="fwd_remember">下次连接也转发</string>
+    <string name="zmx_host_report">主机环境</string>
+    <string name="zmx_host_python">需要可用的 Python 3.8 或更高版本。</string>
+    <string name="zmx_host_commands">缺少命令 %1$s</string>
+    <string name="zmx_host_existing">检测到 zmx，安装时会先验证并尝试复用。</string>
+    <string name="zmx_host_download">需要下载并校验 zmx 0.8.1。</string>
+    <string name="zmx_host_no_discovery">无法自动发现服务，仍可手动指定转发端口。</string>
+    <string name="zmx_host_retry">处理后点刷新重新检查，也可以继续使用临时 shell。</string>
+    <string name="zmx_host_unchecked">暂时无法确认主机环境。可先刷新，安装时会重新检查依赖，必要时下载并校验 zmx。</string>
+    <string name="zmx_host_status">查看环境</string>
+    <string name="fwd_edit_failed">指定的本机端口 %1$d 不可用，原地址仍可使用。</string>
+    <string name="hostkey_check_command">在主机上核对该类型的公钥</string>
 </resources>

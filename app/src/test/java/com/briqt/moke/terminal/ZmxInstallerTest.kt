@@ -101,9 +101,10 @@ class ZmxInstallerTest {
         val result = run()
         assertTrue(result.output, result.ok)
         assertTrue(File(root, "download-url").readText().contains("linux-aarch64.tar.gz"))
-        val output = process(listOf("/bin/sh", File(home, ".local/bin/remote-work").path,
+        val output = processPty(listOf(File(home, ".local/bin/remote-work").path,
             "中文 ' \$(touch unsafe)", "program", "two words"))
-        assertEquals("NAME=中文 ' \$(touch unsafe)\nARGS=program two words\nDIR=${home.path}/.local/state/resume-terminal/zmx\n", output)
+        assertTrue(output, output.startsWith(
+            "NAME=中文 ' \$(touch unsafe)\nARGS=program two words\nDIR=${home.path}/.local/state/resume-terminal/zmx\n"))
         assertFalse(File(root, "unsafe").exists())
         assertNoStaging()
     }
@@ -119,9 +120,9 @@ class ZmxInstallerTest {
         assertTrue(run().ok)
         val helper = File(home, ".local/bin/remote-work").path
         for (name in listOf("", "   ", "-bad", "../bad", "bad\\name", "bad\nname", "bad\tname", "中".repeat(22))) {
-            assertFalse(process(listOf("/bin/sh", helper, name), expectedExit = 2).contains("NAME="))
+            assertFalse(process(listOf(helper, name), expectedExit = 2).contains("NAME="))
         }
-        assertTrue(process(listOf("/bin/sh", helper, "中".repeat(21))).contains("NAME="))
+        assertTrue(processPty(listOf(helper, "中".repeat(21))).contains("NAME="))
     }
 
     private fun fixture(block: Fixture.() -> Unit) {
@@ -135,7 +136,7 @@ class ZmxInstallerTest {
         val bin = File(root, "tools").apply { mkdirs() }
         init {
             for (name in listOf("sh", "bash", "dirname", "uname", "mkdir", "mktemp", "rm", "chmod",
-                "mv", "cp", "grep", "cat", "curl", "tar", "gzip", "sha256sum")) {
+                "mv", "cp", "grep", "cat", "curl", "tar", "gzip", "sha256sum", "python3", "env")) {
                 Files.createSymbolicLink(File(bin, name).toPath(), File("/usr/bin/$name").toPath())
             }
             tool("uname", "[ \"\$1\" = -s ] && echo Linux || echo x86_64")
@@ -165,7 +166,11 @@ class ZmxInstallerTest {
         }
 
         fun run(homeOverride: File = home): ZmxActionResult {
-            val command = ZmxInstaller.command(File(assets, "install.sh").readText(), File(assets, "remote-work").readText())
+            // Keep the installer's system lookup inside this fixture, including curl and uname.
+            val source = File(assets, "install.sh").readText()
+            val systemDirs = "PATH=/usr/bin:/bin:/usr/local/bin:"
+            check(source.contains(systemDirs))
+            val command = ZmxInstaller.command(source.replace(systemDirs, "PATH="), File(assets, "remote-work").readText())
             return Zmx.parseAction(process(listOf("/bin/sh", "-c", command), homeOverride))!!
         }
 
@@ -184,12 +189,16 @@ class ZmxInstallerTest {
             val p = ProcessBuilder(args).directory(root).redirectErrorStream(true).apply {
                 environment()["HOME"] = homeOverride.path
                 environment()["PATH"] = bin.path
+                environment().remove("ZMX_SESSION")
             }.start()
             assertTrue("Script exceeded 10s", p.waitFor(10, TimeUnit.SECONDS))
             val output = p.inputStream.bufferedReader().readText()
             assertEquals(output, expectedExit, p.exitValue())
             return output
         }
+
+        fun processPty(args: List<String>): String = process(listOf("/usr/bin/python3", "-c",
+            "import pty,sys;sys.exit(pty.spawn(sys.argv[1:])>>8)") + args).replace("\r\n", "\n")
     }
 
     private fun fakeZmx(versionFails: Boolean = false): String = """

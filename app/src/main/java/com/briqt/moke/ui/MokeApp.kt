@@ -14,6 +14,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
@@ -31,6 +33,7 @@ import com.briqt.moke.data.Host
 import com.briqt.moke.data.KeyboardMode
 import com.briqt.moke.data.ThemeMode
 import com.briqt.moke.terminal.Tmux
+import com.briqt.moke.terminal.Zmx
 
 /** 底部导航分区。 */
 enum class HomeTab { Connections, Sessions, Settings }
@@ -101,17 +104,19 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val includePrerelease by vm.includePrerelease.collectAsState()
     val updateInfo by vm.updateInfo.collectAsState()
     val openSessionsRequest by vm.openSessionsRequest.collectAsState()
+    val recentWork by vm.sessions.workspaces.recent.collectAsState()
 
     // 点后台保活通知：只有一个会话就直接进它，多个就进会话列表；停在文件页的先断开 SFTP。
     LaunchedEffect(openSessionsRequest) {
         val req = openSessionsRequest ?: return@LaunchedEffect
         if (screen is Screen.Files) vm.closeFiles()
         val list = vm.sessions.sessions.value
+        val active = list.filter { it.alive.value }
         val target = req.sessionId?.takeIf { id -> list.any { it.id == id } }
         if (target != null) {
             screen = Screen.Terminal(target)
-        } else if (list.size == 1) {
-            screen = Screen.Terminal(list.first().id)
+        } else if (active.size == 1) {
+            screen = Screen.Terminal(active.first().id)
         } else {
             screen = Screen.Home
             homeTab = HomeTab.Sessions
@@ -180,6 +185,14 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onOpenAppearance = { screen = Screen.Appearance },
             onOpenTerminalSettings = { screen = Screen.TerminalSettings },
             onOpenAbout = { screen = Screen.About },
+            recentWorkLabel = recentWork?.takeIf { recent -> hosts.any { it.id == recent.hostId } }?.let { recent ->
+                val host = hosts.first { it.id == recent.hostId }
+                if (recent.kind == com.briqt.moke.data.SessionPersistence.NONE) host.displayName
+                else "${recent.name} · ${host.displayName}"
+            },
+            onContinueLastWork = { vm.continueRecentWork()?.let { screen = Screen.Terminal(it) } },
+            onNewConnection = { host -> screen = Screen.Terminal(vm.openSession(
+                host.copy(zmxSessionName = "", tmuxSessionName = ""), reuseExisting = false)) },
         )
 
         is Screen.Edit -> HostEditScreen(
@@ -192,6 +205,10 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onCancel = { screen = Screen.Home },
             savedFingerprint = s.host?.let { vm.savedFingerprint(it) },
             onClearFingerprint = { h, p -> vm.clearFingerprint(Host(host = h, port = p)) },
+            onSaveAndConnect = { host ->
+                vm.save(host)
+                screen = Screen.Terminal(vm.openSession(host))
+            },
         )
 
         is Screen.Terminal -> {
@@ -206,11 +223,23 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     // 正看着的会话不发提醒；进来即收起它已有的提醒。
                     val appContext = LocalContext.current.applicationContext
                     DisposableEffect(s.sessionId) {
+                        vm.sessions.workspaces.markActive(ts)
                         TerminalAlerts.visibleSessionId = s.sessionId
                         TerminalAlerts.cancel(appContext, s.sessionId)
                         onDispose { if (TerminalAlerts.visibleSessionId == s.sessionId) TerminalAlerts.visibleSessionId = null }
                     }
                     val quickShortcut by vm.quickShortcut.collectAsState()
+                    val occupancy by ts.zmxOccupancy.collectAsState()
+                    occupancy?.takeIf { zmxPickerFor != ts.id }?.let { occupied ->
+                        ZmxTakeoverDialog(
+                            occupancy = occupied,
+                            onCancel = { vm.chooseOtherZmxSession(ts) },
+                            onTakeover = {
+                                ts.zmxOccupancy.value = null
+                                ts.session.write(Zmx.takeoverReply(occupied))
+                            },
+                        )
+                    }
                     TerminalScreen(
                         ts = ts,
                         primaryFontId = primaryFontId,
@@ -263,6 +292,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         onZmxOpen = { name -> screen = Screen.Terminal(vm.openZmxSession(ts, name)) },
                         onZmxKill = { name -> vm.killZmx(ts, name) },
                         onZmxInstall = { vm.installZmx(ts) },
+                        onSaveForwards = { prefs -> vm.saveForwards(ts, prefs) },
+                        pickerVisible = zmxPickerFor == ts.id || tmuxPickerFor == ts.id,
                         onOpenFiles = { openFiles(ts.host, ts.id) },
                         quickShortcut = quickShortcut,
                         onQuickShortcut = vm::setQuickShortcut,
@@ -271,10 +302,21 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         val zmxState by ts.zmxState.collectAsState()
                         ZmxPickerDialog(
                             sessions = zmxState.sessions,
+                            busy = zmxState.busy,
+                            message = zmxState.message,
+                            onRefresh = { vm.refreshZmx(ts) },
+                            allowPlainShell = occupancy == null,
                             onPick = { name ->
                                 vm.pickZmxSession(ts.id, name)?.let { screen = Screen.Terminal(it) }
                             },
-                            onPlainShell = { vm.dismissZmxPicker() },
+                            onPlainShell = {
+                                vm.dismissZmxPicker()
+                                if (occupancy != null) {
+                                    vm.closeSession(ts.id)
+                                    screen = Screen.Home
+                                    homeTab = HomeTab.Sessions
+                                }
+                            },
                         )
                     }
                     // 连接即选会话：主机「会话持久化=tmux」且还没记住选择时，连上后弹一次。
@@ -471,7 +513,13 @@ private fun HostKeyConfirmDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.hostkey_confirm_title)) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val algorithm = when {
+                    request.keyType.contains("ed25519", ignoreCase = true) -> "ed25519"
+                    request.keyType.contains("rsa", ignoreCase = true) -> "rsa"
+                    request.keyType.contains("ecdsa", ignoreCase = true) -> "ecdsa"
+                    else -> null
+                }
                 Text(
                     stringResource(R.string.hostkey_confirm_body, request.target),
                     style = MaterialTheme.typography.bodyMedium,
@@ -485,6 +533,13 @@ private fun HostKeyConfirmDialog(
                     fontFamily = MokeMono,
                     modifier = Modifier.padding(top = 12.dp),
                 )
+                if (algorithm != null) {
+                    Text(stringResource(R.string.hostkey_check_command), style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("ssh-keygen -lf /etc/ssh/ssh_host_${algorithm}_key.pub",
+                        style = MaterialTheme.typography.bodySmall, fontFamily = MokeMono,
+                        modifier = Modifier.padding(top = 4.dp))
+                }
             }
         },
         confirmButton = {

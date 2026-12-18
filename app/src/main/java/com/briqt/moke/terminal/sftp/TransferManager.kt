@@ -23,7 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.InputStream
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 传输队列：**串行**执行，一次一个文件。
@@ -49,28 +50,30 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
     private val cancelling = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var pump: Job? = null
     private val pumpLock = Any()
+    private val persistenceLock = Mutex()
+    private val activeLock = Any()
+    private var activeTransfer: Pair<String, SftpSession>? = null
 
-    init {
-        scope.launch {
-            // 恢复上次的任务表：上次还在跑的（RUNNING/QUEUED）说明进程被杀了，标成「已中断」等用户决定，
-            // 不自动重开——自动重传可能在计费网络上偷跑流量。
-            val restored = store.load().map {
-                if (it.active) it.copy(state = TransferState.FAILED, error = appContext.localized(R.string.transfer_interrupted))
-                else it
-            }
-            _tasks.value = restored
+    private val restore = scope.launch {
+        // 恢复上次的任务表：上次还在跑的（RUNNING/QUEUED）说明进程被杀了，标成「已中断」等用户决定，
+        // 不自动重开——自动重传可能在计费网络上偷跑流量。
+        val restored = store.load().map {
+            if (it.active) it.copy(state = TransferState.FAILED, error = appContext.localized(R.string.transfer_interrupted))
+            else it
         }
+        _tasks.update { current -> mergeRestoredTransfers(restored, current) }
     }
 
     // ---------- 入队 ----------
 
     /** 上传本地文档（SAF URI）到远端目录。 */
-    fun enqueueUpload(host: Host, uris: List<Uri>, remoteDir: String) {
+    fun enqueueUpload(host: Host, uris: List<Uri>, remoteDir: String, jumpHost: Host? = null) {
         val added = uris.map { uri ->
             val (name, size) = queryNameSize(uri)
             TransferTask(
                 hostId = host.id,
                 hostLabel = host.displayName,
+                routeIdentity = transferRouteIdentity(host, jumpHost),
                 direction = TransferDirection.UPLOAD,
                 remotePath = RemotePath.join(remoteDir, name),
                 name = name,
@@ -86,12 +89,13 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
      * 下载远端文件。[treeUri] 为空表示用默认落点（系统「下载」下的 `Moke` 子目录），
      * 非空则落到用户自己选的目录树。目标文档在真正开始传时才创建。
      */
-    fun enqueueDownload(host: Host, entry: RemoteEntry, treeUri: Uri?) {
+    fun enqueueDownload(host: Host, entry: RemoteEntry, treeUri: Uri?, jumpHost: Host? = null) {
         addAll(
             listOf(
                 TransferTask(
                     hostId = host.id,
                     hostLabel = host.displayName,
+                    routeIdentity = transferRouteIdentity(host, jumpHost),
                     direction = TransferDirection.DOWNLOAD,
                     remotePath = entry.path,
                     name = entry.name,
@@ -115,21 +119,39 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
     // ---------- 控制 ----------
 
     fun cancel(id: String) {
-        cancelling += id
-        update(id) { it.copy(state = TransferState.CANCELLED) }
+        synchronized(activeLock) {
+            cancelling += id
+            update(id) { it.copy(state = TransferState.CANCELLED) }
+        }
+        closeActiveTransfer(id)
+        persist()
     }
 
     /** 继续/重试：回到队列，由工作线程判断能不能续。 */
     fun retry(id: String) {
-        cancelling -= id
-        update(id) { it.copy(state = TransferState.QUEUED, error = "") }
+        // A cancelled attempt may still be returning from a blocked write.
+        // Keep its cancellation until it exits, then the pump takes QUEUED.
+        synchronized(activeLock) {
+            if (activeTransfer?.first == id) cancelling += id else cancelling -= id
+            update(id) { it.copy(state = TransferState.QUEUED, error = "") }
+        }
+        closeActiveTransfer(id)
+        persist()
         start()
     }
 
     fun remove(id: String) {
-        cancelling += id
-        _tasks.update { list -> list.filterNot { it.id == id } }
+        synchronized(activeLock) {
+            cancelling += id
+            _tasks.update { list -> list.filterNot { it.id == id } }
+        }
+        closeActiveTransfer(id)
         persist()
+    }
+
+    private fun closeActiveTransfer(id: String) {
+        val active = synchronized(activeLock) { activeTransfer?.takeIf { it.first == id }?.second } ?: return
+        scope.launch { active.close() }
     }
 
     fun clearFinished() {
@@ -163,6 +185,7 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
     private suspend fun pumpLoop() {
         val self = kotlin.coroutines.coroutineContext[Job]
         try {
+            restore.join()
             while (true) {
                 val task = synchronized(pumpLock) {
                     _tasks.value.firstOrNull { it.state == TransferState.QUEUED }
@@ -187,18 +210,39 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
 
     private suspend fun runOne(task: TransferTask) {
         val hosts = hostStore.hosts.first()
+        if (cancelling.contains(task.id) || current(task.id)?.state != TransferState.QUEUED) return
         val host = hosts.firstOrNull { it.id == task.hostId }
         if (host == null) {
             update(task.id) {
-                it.copy(state = TransferState.FAILED, error = appContext.localized(R.string.transfer_host_gone))
+                if (it.state == TransferState.QUEUED) {
+                    it.copy(state = TransferState.FAILED, error = appContext.localized(R.string.transfer_host_gone))
+                } else it
             }
             return
         }
         val jump = host.jumpHostId.takeIf { it.isNotBlank() && it != host.id }
             ?.let { id -> hosts.firstOrNull { it.id == id } }
+        if (!task.matchesRoute(host, jump)) {
+            update(task.id) {
+                if (it.state == TransferState.QUEUED) it.copy(state = TransferState.FAILED,
+                    error = appContext.localized(R.string.transfer_destination_changed)) else it
+            }
+            persist()
+            return
+        }
 
-        update(task.id) { it.copy(state = TransferState.RUNNING, error = "") }
         val session = SftpSession(host, jump, appContext)
+        val accepted = synchronized(activeLock) {
+            if (cancelling.contains(task.id) || current(task.id)?.state != TransferState.QUEUED) false else {
+                activeTransfer = task.id to session
+                update(task.id) { if (it.state == TransferState.QUEUED) it.copy(state = TransferState.RUNNING, error = "") else it }
+                true
+            }
+        }
+        if (!accepted) {
+            session.close()
+            return
+        }
         try {
             when (task.direction) {
                 TransferDirection.DOWNLOAD -> runDownload(task, session)
@@ -207,13 +251,13 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
         } catch (t: Throwable) {
             val cancelled = cancelling.contains(task.id)
             update(task.id) {
-                it.copy(
-                    state = if (cancelled) TransferState.CANCELLED else TransferState.FAILED,
-                    error = if (cancelled) "" else describe(t, session.consumeNotice()),
-                )
+                completedTransferState(it, cancelled, describe(t, session.consumeNotice()))
             }
         } finally {
-            cancelling -= task.id
+            synchronized(activeLock) {
+                if (activeTransfer?.second === session) activeTransfer = null
+                cancelling -= task.id
+            }
             runCatching { session.close() }
             persist()
         }
@@ -255,7 +299,13 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
                 resolver.openOutputStream(target)
             } else {
                 runCatching { resolver.openOutputStream(target, "wt") }.getOrNull()
-                    ?: resolver.openOutputStream(target)
+                    ?: run {
+                        // "w" is provider-defined and may keep an old tail.
+                        // A fresh document has no stale bytes to corrupt a reset.
+                        target = createTarget(current)
+                        update(task.id) { it.copy(localUri = target.toString()) }
+                        resolver.openOutputStream(target)
+                    }
             } ?: throw IllegalStateException(appContext.localized(R.string.transfer_local_unwritable))
         }
 
@@ -281,20 +331,28 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
         val localSize = queryNameSize(source).second
         val remoteExisting = session.stat(task.remotePath)?.size ?: 0L
         val resume = TransferTask.canResumeUpload(task, remoteExisting, localSize)
-        val offset = if (resume) task.done else 0L
+        var offset = if (resume) task.done else 0L
 
-        update(task.id) { it.copy(done = offset, total = localSize) }
-        val input = resolver.openInputStream(source)
+        var input = resolver.openInputStream(source)
             ?: throw IllegalStateException(appContext.localized(R.string.transfer_local_unreadable))
-        val pos = input.use { stream ->
-            if (offset > 0L) skipExactly(stream, offset)
+        val pos = try {
+            if (offset > 0L && !session.matchesUploadPrefix(input, task.remotePath, offset) { cancelling.contains(task.id) }) {
+                input.close()
+                offset = 0L
+                input = resolver.openInputStream(source)
+                    ?: throw IllegalStateException(appContext.localized(R.string.transfer_local_unreadable))
+            }
+            if (cancelling.contains(task.id)) return
+            update(task.id) { it.copy(done = offset, total = localSize) }
             session.upload(
-                source = stream,
+                source = input,
                 remote = task.remotePath,
                 offset = offset,
                 onProgress = { progress(task.id, it) },
                 cancelled = { cancelling.contains(task.id) },
             )
+        } finally {
+            input.close()
         }
         // 上传续传要求「远端已有字节数 == 我们记的 done」**完全相等**，而 progress 是节流的：
         // 不把真实落点写回去，取消后 done 恒小于远端实际大小，续传判定必不成立 → 每次都从 0 重传。
@@ -302,30 +360,10 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
         finish(task.id)
     }
 
-    /**
-     * SAF 的流不保证 `skip` 一次到位（甚至可能返回 0），必须循环并核对实际跳过量；
-     * 跳不到就只能判定续传失败，绝不能从错误的偏移接着写。
-     */
-    private fun skipExactly(stream: InputStream, offset: Long) {
-        var left = offset
-        val scratch = ByteArray(32 * 1024)
-        while (left > 0) {
-            val skipped = stream.skip(left)
-            if (skipped > 0) {
-                left -= skipped
-                continue
-            }
-            val n = stream.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
-            if (n <= 0) throw IllegalStateException(appContext.localized(R.string.transfer_local_seek_failed))
-            left -= n
-        }
-    }
-
     private fun finish(id: String) {
-        if (cancelling.contains(id)) {
-            update(id) { it.copy(state = TransferState.CANCELLED) }
-        } else {
-            update(id) { it.copy(state = TransferState.DONE, done = if (it.total >= 0) it.total else it.done) }
+        val cancelled = cancelling.contains(id)
+        update(id) { completedTransferState(it, cancelled) }
+        if (current(id)?.state == TransferState.DONE) {
             // 上传成功要通知上层：文件页看的是一次性拉取的列表快照，不刷新的话刚传上去的文件
             // 根本不出现，用户看不到任何痕迹，只能理解成"传失败了"。
             current(id)
@@ -357,8 +395,13 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
     }
 
     private fun persist() {
-        val snapshot = _tasks.value
-        scope.launch { store.save(snapshot) }
+        scope.launch {
+            restore.join()
+            // Writers can reach this coroutine in a different order. Read the
+            // latest table under the lock so an old request cannot restore a
+            // removed or already completed task after a newer save.
+            persistenceLock.withLock { store.save(_tasks.value) }
+        }
     }
 
     /**
@@ -442,12 +485,12 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
                 ?.use { c ->
                     if (c.moveToFirst()) {
-                        val n = if (!c.isNull(0)) c.getString(0) else fallback
+                        val n = RemotePath.uploadName(if (!c.isNull(0)) c.getString(0) else fallback)
                         val s = if (!c.isNull(1)) c.getLong(1) else -1L
                         n to s
                     } else null
                 }
-        }.getOrNull() ?: (fallback to -1L)
+        }.getOrNull() ?: (RemotePath.uploadName(fallback) to -1L)
     }
 
     companion object {
@@ -460,4 +503,18 @@ class TransferManager(context: Context, private val hostStore: HostStore) {
         val base = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
         return if (notice.isNullOrBlank()) base else "$notice\n$base"
     }
+}
+
+/** A late result from a cancelled attempt must leave a requested retry queued. */
+internal fun completedTransferState(current: TransferTask, cancelled: Boolean, error: String? = null): TransferTask = when {
+    current.state == TransferState.QUEUED -> current
+    cancelled || current.state == TransferState.CANCELLED -> current.copy(state = TransferState.CANCELLED, error = "")
+    error != null -> current.copy(state = TransferState.FAILED, error = error)
+    else -> current.copy(state = TransferState.DONE, done = if (current.total >= 0) current.total else current.done)
+}
+
+/** Enqueueing while disk restoration runs must preserve both old receipts and new work. */
+internal fun mergeRestoredTransfers(restored: List<TransferTask>, enqueued: List<TransferTask>): List<TransferTask> {
+    val newIds = enqueued.mapTo(HashSet()) { it.id }
+    return restored.filterNot { it.id in newIds } + enqueued
 }

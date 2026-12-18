@@ -8,8 +8,40 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
+import java.net.URLEncoder
+import java.util.Base64
+import org.json.JSONObject
 
 class ZmxTest {
+    @Test fun loginBannersAreNotProtocolErrors() {
+        val banner = "Last login: Friday\r\nCustom environment\n"
+        assertEquals(ZmxDiscovery.NotInstalled, Zmx.parseDiscovery(banner + "__MOKE_ZMX__:missing\n"))
+        assertEquals(ZmxActionResult(true, "installed"),
+            Zmx.parseAction(banner + "__MOKE_ZMX_RC__:0\ninstalled"))
+        assertEquals(ZmxDiscovery.Malformed, Zmx.parseDiscovery(banner + "__MOKE_ZMX__:ready\nbroken"))
+        val result = HostCheck.parse(banner + "__RESUME_HOST_V1__|Linux|aarch64|missing|download|missing|no|python,curl")
+        assertEquals(listOf("python", "curl"), result?.issues)
+        assertTrue(result?.blocked == true && !result.discovery)
+        assertEquals(null, HostCheck.parse("__RESUME_HOST_V1__|bad|data"))
+    }
+
+    @Test fun actualHostCheckIsReadOnlyAndIgnoresBrokenPythonPaths() {
+        val home = Files.createTempDirectory("host-check").toFile()
+        try {
+            val probe = java.io.File("src/main/assets/companion/check-host.sh").readText()
+            val process = ProcessBuilder("/bin/sh", "-c", HostCheck.command(probe)).apply {
+                environment()["HOME"] = home.path
+                environment()["PYTHONHOME"] = home.resolve("nonexistent").path
+                environment()["PATH"] = "/usr/bin:/bin"
+            }.start()
+            val output = process.inputStream.bufferedReader().readText()
+            assertEquals(0, process.waitFor())
+            val result = checkNotNull(HostCheck.parse(output))
+            assertTrue(result.python.first().isDigit())
+            assertTrue(home.listFiles()!!.isEmpty())
+        } finally { home.deleteRecursively() }
+    }
+
     @Test
     fun `accepts real zmx list format and an empty host`() {
         val result = Zmx.parseDiscovery(
@@ -94,18 +126,110 @@ class ZmxTest {
     @Test fun emptyListWarningIsNotMistakenForAParseFailure() {
         withFakeZmx { home ->
             java.io.File(home, ".local/bin/zmx").writeText("#!/bin/sh\necho 'no sessions found' >&2\nexit 0\n")
-            assertEquals(ZmxDiscovery.Ready(emptyList()),
-                Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, home)))
+            val result = Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, home)) as ZmxDiscovery.Ready
+            assertEquals(emptyList<ZmxSession>(), result.sessions)
+            assertTrue(result.exclusiveReady)
         }
     }
 
-    @Test fun attachRuntimeFailureReportsPlainShellInsteadOfKeepingPersistentIdentity() {
-        withFakeZmx { home ->
-            java.io.File(home, ".local/bin/zmx").writeText("#!/bin/sh\n[ \"\$1\" = version ] && exit 0\nexit 1\n")
-            val output = shell(Zmx.attachCommand("saved"), home)
-            assertTrue(output.contains("FALLBACK"))
-            assertTrue(output.contains(Zmx.FALLBACK_TITLE))
+    @Test fun discoveryIdentityIsStableAcrossConnectionsAndSeparatesSocketDirectories() {
+        withFakeZmx { first ->
+            val identity = (Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, first)) as ZmxDiscovery.Ready).hostId
+            assertTrue(identity?.matches(Regex("[0-9a-f]{64}")) == true)
+            assertEquals(identity,
+                (Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, first)) as ZmxDiscovery.Ready).hostId)
+            withFakeZmx { second ->
+                assertFalse(identity ==
+                    (Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, second)) as ZmxDiscovery.Ready).hostId)
+            }
         }
+    }
+
+    @Test fun discoveryDeduplicatesNamesAndRejectsMalformedIdentity() {
+        val entry = "name=work\tpid=42\tclients=1\tcreated=123\tcwd=/home/u\n"
+        val identity = "a".repeat(64)
+        val result = Zmx.parseDiscovery("__MOKE_ZMX__:exclusive\n__MOKE_ZMX_HOST__:$identity\n" +
+            entry + entry) as ZmxDiscovery.Ready
+        assertEquals(identity, result.hostId)
+        assertEquals(1, result.sessions.size)
+        assertEquals(ZmxDiscovery.Malformed,
+            Zmx.parseDiscovery("__MOKE_ZMX__:exclusive\n__MOKE_ZMX_HOST__:broken\n" + entry))
+    }
+
+    @Test fun discoveryReadsTrackedTitlesWithoutLosingStableNames() {
+        val title = "API 服务器 · 中文🙂"
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(title.toByteArray())
+        val result = Zmx.parseDiscovery("__MOKE_ZMX__:exclusive\n__MOKE_ZMX_TITLES__:ready\n" +
+            "name=2\tpid=42\tclients=1\tcreated=123\tcwd=/home/u\tresume_title=$encoded\n")
+            as ZmxDiscovery.Ready
+        assertEquals("2", result.sessions.single().name)
+        assertEquals(title, result.sessions.single().title)
+        assertTrue(result.titleTrackingReady)
+        assertEquals(null, (Zmx.parseDiscovery("__MOKE_ZMX__:ready\n" +
+            "name=2\tpid=42\tclients=0\tcreated=124\tresume_title=broken%\n")
+            as ZmxDiscovery.Ready).sessions.single().title)
+    }
+
+    @Test fun titleCapabilityDoesNotRequireACompanionUpgradeToAttach() {
+        withFakeZmx { home ->
+            val helper = java.io.File(home, ".local/bin/remote-work")
+            assertFalse((Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, home))
+                as ZmxDiscovery.Ready).titleTrackingReady)
+            helper.appendText("\n# RESUME_TERMINAL_TITLE_V1\n")
+            assertTrue((Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, home))
+                as ZmxDiscovery.Ready).titleTrackingReady)
+            assertTrue(shell(Zmx.attachCommand("saved"), home).contains("NAME=saved"))
+        }
+    }
+
+    @Test fun lockFailureEndsTheConnectionWithoutOpeningAnUnprotectedShell() {
+        withFakeZmx { home ->
+            java.io.File(home, ".local/bin/remote-work").writeText(
+                "#!/usr/bin/env python3\n# RESUME_SINGLE_DEVICE_V1 RESUME_TERMINAL_RESET_V1\nprint('Lock failure')\nraise SystemExit(1)\n")
+            val output = shell(Zmx.attachCommand("saved"), home, expectedExit = 1)
+            assertTrue(output.contains("Lock failure"))
+            assertFalse(output.contains(Zmx.FALLBACK_TITLE))
+        }
+    }
+
+    @Test fun oldCompanionCannotBypassTheOwnerLock() {
+        withFakeZmx { home ->
+            java.io.File(home, ".local/bin/remote-work").delete()
+            val output = shell(Zmx.attachCommand("saved"), home)
+            assertTrue(output.contains("Update the Linux companion"))
+            assertTrue(output.contains(Zmx.FALLBACK_TITLE))
+            assertFalse(output.contains("NAME="))
+        }
+    }
+
+    @Test fun companionWithoutTerminalCleanupMustBeUpdated() {
+        withFakeZmx { home ->
+            val helper = java.io.File(home, ".local/bin/remote-work")
+            helper.writeText(helper.readText().replace("RESUME_TERMINAL_RESET_V1", "OLD_RESET_REVISION"))
+            assertFalse((Zmx.parseDiscovery(shell(Zmx.DISCOVER_CMD, home))
+                as ZmxDiscovery.Ready).exclusiveReady)
+            val output = shell(Zmx.attachCommand("saved"), home)
+            assertTrue(output.contains("Update the Linux companion"))
+            assertTrue(output.contains(Zmx.FALLBACK_TITLE))
+            assertFalse(output.contains("NAME="))
+        }
+    }
+
+    @Test fun occupancyProtocolPreservesNamesAndRejectsMalformedMessages() {
+        val occupancy = ZmxOccupancy("中文 ' 项目", "电脑 · 测试", "one-owner-token")
+        val payload = JSONObject().put("name", occupancy.name)
+            .put("device", occupancy.device).put("token", occupancy.token).toString()
+        assertEquals(ZmxNotice.Busy(occupancy), Zmx.parseNotice(
+            "__RESUME_ZMX_BUSY__" + URLEncoder.encode(payload, "UTF-8")))
+        val reply = JSONObject(Zmx.takeoverReply(occupancy))
+        assertEquals("takeover", reply.getString("action"))
+        assertEquals(occupancy.token, reply.getString("expected"))
+        assertEquals(null, Zmx.parseNotice("__RESUME_ZMX_BUSY__broken"))
+        assertEquals(null, Zmx.parseNotice("regular program title"))
+        assertEquals(ZmxNotice.Attached, Zmx.parseNotice("__RESUME_ZMX_ATTACHED__%7B%7D"))
+        assertEquals(ZmxNotice.Attached, Zmx.parseNotice("[mosh] __RESUME_ZMX_ATTACHED__%7B%7D"))
+        assertTrue((Zmx.parseDiscovery("__MOKE_ZMX__:exclusive\n") as ZmxDiscovery.Ready).exclusiveReady)
+        assertFalse((Zmx.parseDiscovery("__MOKE_ZMX__:ready\n") as ZmxDiscovery.Ready).exclusiveReady)
     }
 
     @Test fun shellDiscoveryAndKillPreserveQuoting() {
@@ -136,11 +260,24 @@ class ZmxTest {
                 setExecutable(true)
             }
             java.io.File(bin, "test-shell").apply { writeText("#!/bin/sh\necho FALLBACK\n"); setExecutable(true) }
+            java.io.File(bin, "remote-work").apply {
+                writeText("""
+                    |#!/usr/bin/env python3
+                    |# RESUME_SINGLE_DEVICE_V1
+                    |# RESUME_TERMINAL_RESET_V1
+                    |import os,sys
+                    |print("NAME="+sys.argv[-1])
+                    |print("DIR="+os.environ["ZMX_DIR"])
+                    |print("DETACH="+os.environ["ZMX_NO_DETACH_KEY"])
+                    |print("SESSION="+os.environ.get("ZMX_SESSION","unset"))
+                    |""".trimMargin())
+                setExecutable(true)
+            }
             block(dir.absolutePath)
         } finally { dir.deleteRecursively() }
     }
 
-    private fun shell(command: String, home: String): String {
+    private fun shell(command: String, home: String, expectedExit: Int = 0): String {
         val process = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).apply {
             environment()["HOME"] = home
             environment()["PATH"] = "$home/.local/bin:/usr/bin:/bin"
@@ -148,7 +285,7 @@ class ZmxTest {
             environment()["ZMX_SESSION"] = "unrelated-desktop-session"
         }.start()
         val output = process.inputStream.bufferedReader().readText()
-        assertEquals(output, 0, process.waitFor())
+        assertEquals(output, expectedExit, process.waitFor())
         return output
     }
 }

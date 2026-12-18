@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.provider.Settings
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -15,6 +17,8 @@ import com.briqt.moke.terminal.TerminalLinks
 import com.briqt.moke.terminal.PortForwards
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,12 +27,17 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,6 +55,7 @@ import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
@@ -70,20 +80,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.core.view.doOnLayout
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -105,6 +127,7 @@ import com.briqt.moke.terminal.Modifiers
 import com.briqt.moke.terminal.TermSession
 import com.briqt.moke.terminal.TerminalController
 import com.briqt.moke.terminal.TerminalThemes
+import com.briqt.moke.terminal.TerminalWorkspace
 import com.briqt.moke.terminal.TmuxPhase
 import com.briqt.moke.terminal.TmuxSession
 import com.briqt.moke.terminal.ZmxPhase
@@ -117,7 +140,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(
     ts: TermSession,
@@ -157,13 +180,14 @@ fun TerminalScreen(
     quickShortcut: QuickShortcut = QuickShortcut.SHIFT_LEFT,
     onQuickShortcut: (QuickShortcut) -> Unit = {},
     onZmxInstall: () -> Unit = {},
+    onSaveForwards: suspend (PortForwards.Settings) -> Boolean = { false },
+    pickerVisible: Boolean = false,
 ) {
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val title by ts.displayTitle.collectAsState()
     val alive by ts.alive.collectAsState()
     val connectFailed by ts.connectFailed.collectAsState()
-    val latency by ts.latency.collectAsState()
+    val zmxRunning by ts.remoteZmxRunning.collectAsState()
     val tmuxState by ts.tmuxState.collectAsState()
     val zmxState by ts.zmxState.collectAsState()
     val remoteTmuxName by ts.remoteTmuxName.collectAsState()
@@ -198,9 +222,12 @@ fun TerminalScreen(
     val setupSnackbar = remember(ts.id) { SnackbarHostState() }
     var setupHintShown by rememberSaveable(ts.id) { mutableStateOf(false) }
     val setupHint = stringResource(R.string.zmx_plain_hint)
-    val setupAction = stringResource(R.string.zmx_setup)
+    val setupAction = stringResource(if (zmxState.check?.blocked == true || zmxState.phase == ZmxPhase.ERROR)
+        R.string.zmx_host_status else R.string.zmx_setup)
     LaunchedEffect(zmxState.phase) {
-        if (zmxState.phase == ZmxPhase.NOT_INSTALLED && !setupHintShown) {
+        if (!setupHintShown && !showZmx && remoteZmxName == null &&
+            (zmxState.phase == ZmxPhase.NOT_INSTALLED || zmxState.phase == ZmxPhase.ERROR ||
+                (zmxState.phase == ZmxPhase.READY && !zmxState.exclusiveReady))) {
             setupHintShown = true
             if (setupSnackbar.showSnackbar(setupHint, setupAction, withDismissAction = true,
                     duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) showZmx = true
@@ -229,11 +256,13 @@ fun TerminalScreen(
     var showQuickShortcut by remember(ts.id) { mutableStateOf(false) }
     var panelOpen by remember(ts.id) { mutableStateOf(false) }
 
-    var showComposer by rememberSaveable(ts.id) { mutableStateOf(false) }
+    val workspace = ts.workspace
+    var showComposer by workspace.composerOpen
+    var reading by workspace.readerOpen
     // 顶栏 ⋮ 里的「修改标题」弹窗开关。
     var showTitleDialog by remember(ts.id) { mutableStateOf(false) }
     // 文本段草稿：提升到此，关闭 sheet 保留、发送后清空。
-    var composerText by rememberSaveable(ts.id, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var composerText by workspace.draft
     // 捏合缩放提示（持有当前 sp，非空即显示；2 秒后自动消失）。
     var zoomHintSp by remember(ts.id) { mutableStateOf<Float?>(null) }
     // 「无处可滚」提示：滑动落到既没有历史、也判不出方向键是否安全的状态时说明原因。
@@ -245,7 +274,7 @@ fun TerminalScreen(
     var scrollHintHiddenAt by remember(ts.id) { mutableLongStateOf(0L) }
     // 当前滚屏位置（0 = 底部）：翻进历史时给一个「跳到底部」入口。
     // 此前回到底部只有两条路——反复滑，或随便敲个键（那会真的把字节发给远端）。
-    var topRow by remember(ts.id) { mutableIntStateOf(0) }
+    var scrolledBack by remember(ts.id) { mutableStateOf(false) }
     // 单击命中的链接：非空即显示底部操作条（打开 / 复制），一段时间不操作自动收起。
     var tappedLink by remember(ts.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(tappedLink) {
@@ -256,40 +285,113 @@ fun TerminalScreen(
     val scope = rememberCoroutineScope()
     // View 按会话 id 记忆：切换会话得到全新 View，attach 到既有 session 后滚屏/连接保留。
     val view = remember(ts.id) { TerminalView(context, null) }
+    val imeTarget = WindowInsets.imeAnimationTarget
+    val liveIme = WindowInsets.ime
+    val viewportMotion = remember(view) { TerminalViewportMotion() }
+    var inputAreaHeight by remember(view) { mutableIntStateOf(0) }
+    var inputAreaTargetHeight by remember(view) { mutableIntStateOf(0) }
     var selectingText by remember(ts.id) { mutableStateOf(false) }
-    var savedCommandDraft by rememberSaveable(ts.id, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var savedCommandDraft by workspace.savedDraft
     val composerFocusRequester = remember(ts.id) { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val imeVisible by rememberUpdatedState(WindowInsets.isImeVisible)
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val softwareKeyboardExpected = remember(configuration.keyboard, configuration.hardKeyboardHidden) {
+        configuration.keyboard == Configuration.KEYBOARD_NOKEYS ||
+            configuration.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_NO ||
+            Settings.Secure.getInt(context.contentResolver, "show_ime_with_hard_keyboard", 0) != 0
+    }
+    LaunchedEffect(workspace) {
+        snapshotFlow { workspace.snapshot() }.collectLatest { state ->
+            delay(250)
+            workspace.persist(state)
+        }
+    }
+    fun openReader() {
+        keyboard?.hide()
+        panelOpen = false
+        tappedLink = null
+        scrollHint = false
+        zoomHintSp = null
+        view.stopTextSelectionMode(true)
+        workspace.readerText.value = terminalHistoryText(view)
+        workspace.readerLine = 0
+        workspace.readerOffset = 0
+        reading = true
+    }
     // Output taps should not switch IME routes while an unsent local draft exists.
     SideEffect {
         view.isFocusable = !showComposer
         view.isFocusableInTouchMode = !showComposer
         controller.onKeyboardRequested = {
-            if (showComposer) {
+            if (!reading && (!ts.alive.value || !ts.connected.value) && !showComposer) {
+                showComposer = true
+                true
+            } else if (showComposer && !reading) {
                 composerFocusRequester.requestFocus()
                 keyboard?.show()
                 true
             } else false
         }
     }
-    fun closeComposer(showKeyboard: Boolean = true) {
+    fun closeComposer(showKeyboard: Boolean = true, requestKeyboardHide: Boolean = true) {
         showComposer = false
+        focusManager.clearFocus(force = true)
         view.isFocusable = true
         view.isFocusableInTouchMode = true
         if (showKeyboard) controller.showKeyboard() else {
-            keyboard?.hide()
+            if (requestKeyboardHide) keyboard?.hide()
             view.requestFocus()
         }
+    }
+    // Each newly opened editor must first observe its own open IME. A lingering
+    // closing target from the previous editor must not dismiss a fresh request.
+    LaunchedEffect(view, density, showComposer, reading) {
+        if (!showComposer || reading) return@LaunchedEffect
+        var opened = false
+        snapshotFlow { Triple(imeTarget.getBottom(density), liveIme.getBottom(density), imeVisible) }
+            .collect { (target, current, visible) ->
+                if (target > 0 && current > 0 && visible) opened = true
+                if (opened && target == 0 && (current > 0 || !visible)) {
+                    opened = false
+                    closeComposer(showKeyboard = false, requestKeyboardHide = false)
+                }
+            }
+    }
+    DisposableEffect(lifecycleOwner, ts.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    ts.session.setOutputFramePacing(false)
+                    showComposer = false
+                    panelOpen = false
+                    keyboard?.hide()
+                    focusManager.clearFocus(force = true)
+                    view.clearFocus()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    ts.session.setOutputFramePacing(!reading)
+                    if (!showComposer && !reading) view.requestFocus()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     fun handleBack() {
         mods = Modifiers().also { syncMods(controller, it) }
         when {
+            reading -> reading = false
             panelOpen -> panelOpen = false
             view.isSelectingText -> view.stopTextSelectionMode(true)
             showComposer -> closeComposer(showKeyboard = false)
             else -> { keyboard?.hide(); onBack() }
         }
     }
-    BackHandler(enabled = panelOpen || selectingText || showComposer) { handleBack() }
+    BackHandler(enabled = reading || panelOpen || selectingText || showComposer) { handleBack() }
 
     fun prepareCommand(command: String) {
         val current = composerText.text
@@ -310,6 +412,7 @@ fun TerminalScreen(
     val inputQueue = remember(ts.id) { Channel<ComposerInput.Dispatch>(Channel.UNLIMITED) }
     LaunchedEffect(ts.id) {
         for (input in inputQueue) {
+            if (input.text.isNotEmpty() || input.key.isNotEmpty()) controller.scrollToBottom()
             if (input.text.isNotEmpty()) {
                 // Honor bracketed paste for Codex prompts and multiline shell input.
                 val emulator = ts.session.emulator
@@ -341,7 +444,7 @@ fun TerminalScreen(
             panelOpen = false
             showComposer = true
         } else {
-            inputQueue.trySend(ComposerInput.send(text, false))
+            inputQueue.trySend(ComposerInput.send(text))
         }
     }
     fun copySelection() {
@@ -365,6 +468,7 @@ fun TerminalScreen(
             copySelection()
             return
         }
+        if (!ts.alive.value || !ts.connected.value) return
         val input = ComposerInput.shortcut(if (showComposer) composerText.text else "", bytes)
         if (showComposer && input.remainingDraft != composerText.text) composerText = TextFieldValue(input.remainingDraft)
         inputQueue.trySend(input)
@@ -373,6 +477,8 @@ fun TerminalScreen(
 
 
     DisposableEffect(ts.id) {
+        val savedTopRow = workspace.topRow
+        val savedHistoryRows = workspace.historyRows
         controller.view = view
         view.setTerminalViewClient(controller)
         // 必须可在触摸模式获焦，否则按键/IME 输入会落到其它可聚焦控件。
@@ -385,7 +491,12 @@ fun TerminalScreen(
         view.mokeScrollMode = scrollMode.ordinal
         // mosh 会话里的备用屏是 mosh-client 自己的，不能当作「远端在跑全屏程序」的判据。
         view.mokeMoshSession = ts.host.useMosh
-        view.mokeOnTopRowChanged = java.util.function.IntConsumer { row -> topRow = row }
+        // Only crossing the bottom changes the overlay. Individual history rows
+        // belong to TerminalView and must not recompose the whole screen.
+        view.mokeOnTopRowChanged = java.util.function.IntConsumer { row ->
+            workspace.topRow = row
+            scrolledBack = row < 0
+        }
         view.mokeOnScrollUnavailable = Runnable {
             val now = android.os.SystemClock.elapsedRealtime()
             // 静默窗口期：提示消失后 SCROLL_HINT_COOLDOWN_MS 内不再打扰；之后再滑仍会提示。
@@ -413,7 +524,18 @@ fun TerminalScreen(
         view.setTypeface(resolveTypeface(primaryFontId, fallbackFontId))
         view.setFontSpacing(lineSpacing, letterSpacingEm(letterSpacing))
         view.attachSession(ts.session)
+        view.doOnLayout {
+            val historyRows = view.mEmulator?.screen?.activeTranscriptRows ?: 0
+            view.topRow = if (savedTopRow == 0) 0
+                else (savedTopRow + savedHistoryRows - historyRows).coerceIn(-historyRows, 0)
+            scrolledBack = view.topRow < 0
+            view.invalidate()
+        }
         onDispose {
+            workspace.composerOpen.value = false
+            workspace.topRow = view.topRow
+            workspace.historyRows = view.mEmulator?.screen?.activeTranscriptRows ?: 0
+            workspace.persist()
             // 仅解绑 View——会话保持存活以支持多会话跨页；真正结束由会话列表关闭或传输结束触发。
             if (controller.view === view) {
                 controller.view = null
@@ -465,6 +587,10 @@ fun TerminalScreen(
     // 键盘模式热切换：restartInput 让输入法立刻按新 EditorInfo 重建（否则要退出会话再进才生效）。
     LaunchedEffect(ts.id, scrollMode) { view.mokeScrollMode = scrollMode.ordinal }
 
+    LaunchedEffect(ts.id) {
+        ts.latency.collect { view.mokeRemoteLatencyMillis = it ?: -1 }
+    }
+
     LaunchedEffect(ts.id, keyboardMode) {
         controller.keyboardMode = keyboardMode
         controller.restartInput()
@@ -497,13 +623,15 @@ fun TerminalScreen(
             // 双行顶栏：主标题（会话名）+ 细小副标题（user@host · 协议 · 延迟）。
             // 连接信息收进顶栏，不再单独占用终端区域。
             TerminalTopBar(
-                title = title,
+                titleState = ts.displayTitle,
                 // 副标题第 2 行的身份：连接名（设备名），未命名则回落 user@host。
                 deviceName = ts.host.displayName.ifBlank { stringResource(R.string.unnamed) },
                 useMosh = ts.host.useMosh,
                 alive = alive,
+                exit = sessionExit(alive, remoteZmxName, zmxRunning, remoteTmuxName),
                 persistentDetached = remoteTmuxName != null && tmuxAttached == true,
-                latencyMs = latency,
+                latency = ts.latency,
+                connected = ts.connected,
                 showLatency = !ts.host.useMosh,
                 fontSizeSp = fontSizeSp,
                 extraKeysVisible = extraKeysVisible,
@@ -516,6 +644,7 @@ fun TerminalScreen(
                 sessionTitle = if (ts.host.persistence == SessionPersistence.ZMX)
                     stringResource(R.string.zmx_open) else stringResource(R.string.tmux_open),
                 onOpenSessions = {
+                    keyboard?.hide()
                     if (ts.host.persistence == SessionPersistence.ZMX) {
                         if (!zmxState.busy) onZmxRefresh()
                         showZmx = true
@@ -524,7 +653,8 @@ fun TerminalScreen(
                         showTmux = true
                     }
                 },
-                forwardCount = forwardEntries.size,
+                forwardCount = forwardEntries.count { it.state == PortForwards.State.ACTIVE },
+                forwardAvailable = ts.forwards != null && alive,
                 onOpenForwards = { keyboard?.hide(); showForwards = true },
                 onFontSize = onFontSize,
                 onPickKeyboardMode = { showKeyboardModeDialog = true },
@@ -532,32 +662,77 @@ fun TerminalScreen(
                 onSetTitle = { showTitleDialog = true },
                 onOpenFiles = { keyboard?.hide(); onOpenFiles() },
                 onShowKeyboard = { controller.showKeyboard() },
+                reading = reading,
+                onRead = { if (reading) reading = false else openReader() },
+                compactKeys = workspace.compactKeys.value,
+                onToggleCompactKeys = { workspace.compactKeys.value = !workspace.compactKeys.value },
                 // 离开终端页前先收起软键盘（否则返回列表页键盘残留）。
                 onClose = { keyboard?.hide(); if (confirmClose) showCloseConfirm = true else onClose() },
                 onBack = { handleBack() },
             )
         },
     ) { padding ->
+        // A sheet owns its own keyboard. Resizing the PTY underneath a port
+        // edit or a search would pull unrelated scrollback into the live grid.
+        val sheetVisible = showForwards || showZmx || showTmux || pickerVisible
+        val terminalIme = if (sheetVisible) WindowInsets(0, 0, 0, 0) else liveIme
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                // 消费 Scaffold 已给的系统栏 insets，再叠加 imePadding：
-                // 键盘弹起时 ExtraKeysRow 精确浮在键盘上方，收起时贴导航栏，无重复留白。
+                // Follow the system animation without reflowing the remote grid each frame.
                 .consumeWindowInsets(padding)
-                .imePadding(),
+                .windowInsetsPadding(terminalIme),
         ) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth().clipToBounds(),
             ) {
                 AndroidView(
                     factory = { view },
-                    modifier = Modifier.fillMaxSize(),
+                    update = { it.visibility = if (reading) android.view.View.INVISIBLE else android.view.View.VISIBLE },
+                    modifier = Modifier.fillMaxSize().layout { measurable, constraints ->
+                        val currentIme = terminalIme.getBottom(density)
+                        val targetIme = if (sheetVisible) 0 else imeTarget.getBottom(density)
+                        val consumedBottom = padding.calculateBottomPadding().roundToPx()
+                        val keyboardDelta = (currentIme - consumedBottom).coerceAtLeast(0) -
+                            (targetIme - consumedBottom).coerceAtLeast(0)
+                        val awaitingEditorIme = !sheetVisible && showComposer && !reading &&
+                            !imeVisible && targetIme == 0 && softwareKeyboardExpected
+                        // Insets can announce the closing target one frame before
+                        // the composer folds. Wait for that layout before sending
+                        // the remote endpoint, which also excludes the composer.
+                        val awaitingEditorFold = showComposer && !reading && targetIme == 0 &&
+                            currentIme > 0
+                        val awaitingInputTarget = viewportMotion.awaitingInputTarget(showComposer, inputAreaTargetHeight)
+                        val targetDelta = keyboardDelta + inputAreaHeight - inputAreaTargetHeight
+                        val moving = currentIme != targetIme || inputAreaHeight != inputAreaTargetHeight
+                        // An alternate screen has no scrollback to fill a viewport
+                        // taller than its target grid. Keep its old rows until a
+                        // shrinking viewport reaches the endpoint; expansion is immediate.
+                        val awaitingAlternateShrink = view.mEmulator?.isAlternateBufferActive == true && moving &&
+                            viewportMotion.isShrinking(constraints.maxHeight + targetDelta)
+                        val waitingForTarget = awaitingEditorIme || awaitingEditorFold || awaitingInputTarget || awaitingAlternateShrink
+                        val terminalHeight = viewportMotion.measure(constraints.maxWidth, constraints.maxHeight,
+                            targetDelta, waitingForTarget)
+                        view.setMokeViewportHeight(terminalHeight)
+                        view.setMokeImeAnimationRunning(waitingForTarget)
+                        // The visible Android View follows the system animation. The
+                        // terminal grid uses one endpoint; TerminalView fills the extra
+                        // visible space from received history without moving the View.
+                        val placeable = measurable.measure(constraints)
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            placeable.place(0, 0)
+                        }
+                    },
                 )
+                if (reading) {
+                    TerminalReader(workspace, onClose = { reading = false },
+                        onRefresh = { workspace.readerText.value = terminalHistoryText(view) })
+                }
                 // 缩放提示浮层：字号 + 百分比，非默认给「恢复默认」。
-                zoomHintSp?.let { sp ->
+                zoomHintSp?.takeIf { !reading }?.let { sp ->
                     ZoomHint(
                         sp = sp,
                         onResetDefault = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
@@ -566,7 +741,7 @@ fun TerminalScreen(
                 }
                 // 「无处可滚」提示：说明原因（mosh 不传滚动历史 / 全屏程序自己占着屏幕），
                 // 而不是让滑动看起来像坏了。
-                if (scrollHint) {
+                if (scrollHint && !reading) {
                     ScrollUnavailableHint(
                         text = stringResource(
                             if (ts.host.useMosh) R.string.scroll_none_mosh else R.string.scroll_none_alt
@@ -584,12 +759,12 @@ fun TerminalScreen(
                 // 「跳到底部」：只在真的翻进历史时出现。翻到几百行深处后，回底部原本只能反复滑动，
                 // 或者随便敲个键——但敲键会把字节真发给远端，在别人的 shell 里不是无害动作。
                 JumpToBottomButton(
-                    visible = topRow < 0 && !panelOpen && !showComposer && tappedLink == null,
+                    visible = scrolledBack && !reading && !panelOpen && !showComposer && tappedLink == null,
                     onClick = { controller.scrollToBottom() },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
                 )
                 // 单击命中链接后的操作条：一步可达，但不直接跳走（误触一下就离开终端太粗暴）。
-                tappedLink?.let { url ->
+                tappedLink?.takeIf { !reading }?.let { url ->
                     LinkActionBar(
                         url = url,
                         onOpen = if (TerminalLinks.isLocal(url)) null else {
@@ -623,7 +798,7 @@ fun TerminalScreen(
                 // 只对"整块从下方滑入/滑出"做动画：面板自身高度恒定，动画期间没有内容重排，
                 // 因此不会出现 rc.2 那种边框与内容各走各的。
                 KeyboardPanelOverlay(
-                    visible = panelOpen && (extraKeysVisible || showComposer),
+                    visible = !reading && panelOpen && (extraKeysVisible || showComposer),
                     quickShortcut = quickShortcut,
                     onConfigureShortcut = { showQuickShortcut = true },
                     onCommand = { prepareCommand(it) },
@@ -646,6 +821,7 @@ fun TerminalScreen(
                             stringResource(
                                 when {
                                     connectFailed -> R.string.session_connect_failed
+                                    remoteZmxName != null && zmxRunning == false -> R.string.zmx_remote_ended
                                     remoteZmxName != null -> R.string.zmx_disconnected
                                     remoteTmuxName != null && tmuxAttached == true -> R.string.tmux_left
                                     remoteTmuxName == null && tmuxAttached == false ->
@@ -664,7 +840,11 @@ fun TerminalScreen(
                                     Text("  " + stringResource(R.string.host_edit))
                                 }
                             }
-                            TextButton(onClick = onReconnect) {
+                            TextButton(onClick = {
+                                if (view.topRow < 0 && !reading) openReader()
+                                workspace.persist()
+                                onReconnect()
+                            }) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null)
                                 Text("  " + stringResource(R.string.reconnect))
                             }
@@ -677,65 +857,44 @@ fun TerminalScreen(
                 }
             }
 
-            if (showComposer) {
-                if (savedCommandDraft.text.isNotEmpty()) {
-                    TextButton(
-                        enabled = composerText.text.isEmpty() || composerText.text in listOf("/model", "/resume"),
-                        onClick = {
-                            composerText = savedCommandDraft
-                            savedCommandDraft = TextFieldValue()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(R.string.command_restore_draft)) }
+            if (!reading) TerminalInputArea(
+                workspace = workspace, extraKeysVisible = extraKeysVisible, quickShortcut = quickShortcut,
+                composerVisible = showComposer,
+                // Column measures the fixed input area before the weighted terminal.
+                // Publish both sizes during measurement so the terminal never sees
+                // a one-frame stale endpoint at the start of an animation.
+                modifier = Modifier.layout { measurable, constraints ->
+                    val child = measurable.measure(constraints)
+                    inputAreaHeight = child.height
+                    layout(child.width, child.height) { child.place(0, 0) }
                 }
-                TextBlockComposer(
-                    value = composerText,
-                    onValueChange = { next ->
-                        val character = if (mods.ctrlOn || mods.altOn)
-                            ComposerInput.modifiedInsertion(composerText.text, next.text) else null
-                        if (character != null) dispatchKey(KeyId.Chars(character)) else composerText = next
+                    .animateContentSize(tween(180, easing = FastOutSlowInEasing))
+                    .layout { measurable, constraints ->
+                        val child = measurable.measure(constraints)
+                        inputAreaTargetHeight = child.height
+                        layout(child.width, child.height) { child.place(0, 0) }
                     },
-                    onDismiss = { closeComposer() },
-                    onSend = { enter ->
-                        val text = composerText.text // Read live state: the IME may have just committed a word.
-                        composerText = TextFieldValue()
-                        inputQueue.trySend(ComposerInput.send(text, enter))
-                        // Keep the editor/IME focused for the next command or prompt.
-                    },
-                    onKey = { key, ctrl, alt, shift -> dispatchKey(key, ctrl, alt, shift) },
-                    focusRequester = composerFocusRequester,
-                    isDraftEmpty = { composerText.text.isEmpty() },
-                    onPaste = { pasteClipboard() },
-                    onCopy = { copySelection() },
-                    outputSelected = selectingText,
-                )
-            }
-            if (extraKeysVisible || showComposer) {
-                ExtraKeys(
-                    rows = extraKeyRows(quickShortcut, selectingText || (showComposer && !composerText.selection.collapsed)),
-                    mods = mods,
-                    panelOpen = panelOpen,
-                    composerOpen = showComposer,
-                    onKey = { key -> dispatchKey(key) },
-                    onToggleMod = { kind -> mods = toggleMod(controller, mods, kind) },
-                    onLockMod = { kind ->
-                        mods = mods.lock(kind).also { syncMods(controller, it) }
-                        Toast.makeText(context, context.getString(R.string.modifier_lock_feedback, kind.name), Toast.LENGTH_SHORT).show()
-                    },
-                    onAction = { id ->
-                        when (id) {
-                            ACTION_COMPOSER -> {
-                                if (showComposer) closeComposer() else showComposer = true
-                            }
-                            ACTION_MODEL -> prepareCommand("/model")
-                            ACTION_RESUME -> prepareCommand("/resume")
-                            ACTION_PASTE -> pasteClipboard()
-                            ACTION_COPY -> copySelection()
-                            ACTION_PANEL -> panelOpen = !panelOpen
-                        }
-                    },
-                )
-            } else ExtraKeysRestoreHandle(onRestore = onToggleExtraKeys)
+                alive = ts.alive, connected = ts.connected,
+                selectingText = selectingText, mods = mods, panelOpen = panelOpen,
+                composerFocusRequester = composerFocusRequester,
+                onDismissComposer = { closeComposer() }, onSend = { inputQueue.trySend(ComposerInput.send(it)) },
+                onKey = { key, ctrl, alt, shift -> dispatchKey(key, ctrl, alt, shift) },
+                onPaste = { pasteClipboard() }, onCopy = { copySelection() },
+                onToggleMod = { kind -> mods = toggleMod(controller, mods, kind) },
+                onLockMod = { kind ->
+                    mods = mods.lock(kind).also { syncMods(controller, it) }
+                    Toast.makeText(context, context.getString(R.string.modifier_lock_feedback, kind.name), Toast.LENGTH_SHORT).show()
+                },
+                onAction = { id -> when (id) {
+                    ACTION_COMPOSER -> { if (showComposer) closeComposer() else showComposer = true }
+                    ACTION_MODEL -> prepareCommand("/model")
+                    ACTION_RESUME -> prepareCommand("/resume")
+                    ACTION_PASTE -> pasteClipboard()
+                    ACTION_COPY -> copySelection()
+                    ACTION_PANEL -> panelOpen = !panelOpen
+                } },
+                onRestoreKeys = onToggleExtraKeys,
+            )
         }
     }
 
@@ -758,17 +917,8 @@ fun TerminalScreen(
     }
 
     if (showCloseConfirm) {
-        ConfirmDialog(
-            title = stringResource(R.string.close_connection),
-            message = if (remoteZmxName != null) {
-                stringResource(R.string.close_zmx_connection_confirm, title)
-            } else if (remoteTmuxName != null) {
-                stringResource(R.string.close_tmux_connection_confirm, title)
-            } else {
-                stringResource(R.string.close_connection_confirm, title)
-            },
-            confirmLabel = stringResource(R.string.action_close),
-            destructive = true,
+        SessionExitDialog(
+            ts,
             onConfirm = { showCloseConfirm = false; onClose() },
             onDismiss = { showCloseConfirm = false },
         )
@@ -778,6 +928,7 @@ fun TerminalScreen(
         ts.forwards?.let { forwards ->
             ForwardPanel(
                 forwards = forwards,
+                onSave = onSaveForwards,
                 onOpen = { openUrl(context, it) },
                 onCopy = { copyText(context, it) },
                 onDismiss = { showForwards = false },
@@ -807,6 +958,7 @@ fun TerminalScreen(
         })
     }
     if (showZmx) {
+        val currentTitle by ts.displayTitle.collectAsState()
         ZmxPanel(
             state = zmxState,
             currentName = remoteZmxName,
@@ -816,8 +968,104 @@ fun TerminalScreen(
             onKill = onZmxKill,
             onInstall = onZmxInstall,
             canInstall = alive,
+            currentTitle = currentTitle,
         )
     }
+}
+
+/** Draft edits invalidate this area, without rebuilding the terminal viewport or top bar. */
+@Composable
+private fun TerminalInputArea(
+    workspace: TerminalWorkspace, extraKeysVisible: Boolean, quickShortcut: QuickShortcut,
+    composerVisible: Boolean,
+    modifier: Modifier = Modifier,
+    alive: kotlinx.coroutines.flow.StateFlow<Boolean>, connected: kotlinx.coroutines.flow.StateFlow<Boolean>,
+    selectingText: Boolean, mods: Modifiers, panelOpen: Boolean, composerFocusRequester: FocusRequester,
+    onDismissComposer: () -> Unit, onSend: (String) -> Unit,
+    onKey: (KeyId, Boolean, Boolean, Boolean) -> Unit, onPaste: () -> Unit, onCopy: () -> Unit,
+    onToggleMod: (ModKind) -> Unit, onLockMod: (ModKind) -> Unit, onAction: (String) -> Unit,
+    onRestoreKeys: () -> Unit,
+) {
+    val running by alive.collectAsState()
+    val ready by connected.collectAsState()
+    var composerText by workspace.draft
+    var savedCommandDraft by workspace.savedDraft
+    Column(modifier) {
+    if (composerVisible) {
+        if (savedCommandDraft.text.isNotEmpty()) {
+            TextButton(enabled = composerText.text.isEmpty() || composerText.text in listOf("/model", "/resume"),
+                onClick = { composerText = savedCommandDraft; savedCommandDraft = TextFieldValue() },
+                modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.command_restore_draft)) }
+        }
+        TextBlockComposer(
+            value = composerText,
+            onValueChange = { next ->
+                val character = if (mods.ctrlOn || mods.altOn) ComposerInput.modifiedInsertion(composerText.text, next.text) else null
+                if (character != null) onKey(KeyId.Chars(character), false, false, false) else composerText = next
+            },
+            onDismiss = onDismissComposer,
+            onSend = { val text = composerText.text; composerText = TextFieldValue(); onSend(text) },
+            onKey = onKey, focusRequester = composerFocusRequester, isDraftEmpty = { composerText.text.isEmpty() },
+            onPaste = onPaste, onCopy = onCopy, outputSelected = selectingText,
+            canSend = running && ready,
+        )
+    }
+    if (extraKeysVisible || composerVisible) {
+        ExtraKeys(
+            rows = if (workspace.compactKeys.value) compactExtraKeyRows(selectingText || (composerVisible && !composerText.selection.collapsed))
+                else extraKeyRows(quickShortcut, selectingText || (composerVisible && !composerText.selection.collapsed)),
+            mods = mods, panelOpen = panelOpen, composerOpen = composerVisible,
+            hasDraft = composerText.text.isNotEmpty() || savedCommandDraft.text.isNotEmpty(),
+            onKey = { onKey(it, false, false, false) }, onToggleMod = onToggleMod,
+            onLockMod = onLockMod, onAction = onAction,
+        )
+    } else ExtraKeysRestoreHandle(onRestore = onRestoreKeys)
+    }
+}
+
+/** Resolve one grid endpoint while the visible View follows IME/editor animation. */
+private class TerminalViewportMotion {
+    private var width = 0
+    private var targetHeight = 0
+    private var composer = false
+    private var committedComposer = false
+    private var inputTarget = 0
+    private var previousInputTarget = 0
+    private var awaitingInput = false
+
+    fun awaitingInputTarget(newComposer: Boolean, targetHeight: Int): Boolean {
+        if (composer != newComposer) {
+            composer = newComposer
+            previousInputTarget = inputTarget
+            awaitingInput = newComposer != committedComposer
+        }
+        if (awaitingInput && targetHeight != previousInputTarget) {
+            awaitingInput = false
+            committedComposer = newComposer
+        }
+        if (!awaitingInput) inputTarget = targetHeight
+        return awaitingInput
+    }
+
+    fun isShrinking(height: Int) = height < targetHeight
+
+    fun measure(newWidth: Int, visibleHeight: Int, targetDelta: Int, awaitingTarget: Boolean): Int {
+        if (width != newWidth) {
+            width = newWidth
+            targetHeight = visibleHeight
+        }
+        // The state flag can change before the child reports its new height.
+        // Wait for IME/editor measurement, then apply the final grid exactly once.
+        if (!awaitingTarget || targetHeight <= 0)
+            targetHeight = (visibleHeight + targetDelta).coerceAtLeast(1)
+        return targetHeight
+    }
+}
+
+private fun terminalHistoryText(view: TerminalView): String {
+    val emulator = view.mEmulator ?: return ""
+    return emulator.screen.getSelectedText(0, -emulator.screen.activeTranscriptRows,
+        emulator.mColumns, emulator.mRows - 1).trimEnd('\n')
 }
 
 /**
@@ -893,12 +1141,14 @@ fun fmtFontSize(sp: Float): String =
  */
 @Composable
 private fun TerminalTopBar(
-    title: String,
+    titleState: kotlinx.coroutines.flow.StateFlow<String>,
     deviceName: String,
     useMosh: Boolean,
     alive: Boolean,
+    exit: SessionExit,
     persistentDetached: Boolean = false,
-    latencyMs: Int?,
+    latency: kotlinx.coroutines.flow.StateFlow<Int?>,
+    connected: kotlinx.coroutines.flow.StateFlow<Boolean>,
     showLatency: Boolean,
     fontSizeSp: Float,
     extraKeysVisible: Boolean,
@@ -908,6 +1158,7 @@ private fun TerminalTopBar(
     sessionTitle: String,
     onOpenSessions: () -> Unit,
     forwardCount: Int,
+    forwardAvailable: Boolean,
     onOpenForwards: () -> Unit,
     onFontSize: (Float) -> Unit,
     onPickKeyboardMode: () -> Unit,
@@ -917,7 +1168,15 @@ private fun TerminalTopBar(
     onShowKeyboard: () -> Unit,
     onClose: () -> Unit,
     onBack: () -> Unit,
+    reading: Boolean,
+    onRead: () -> Unit,
+    compactKeys: Boolean,
+    onToggleCompactKeys: () -> Unit,
 ) {
+    val title by titleState.collectAsState()
+    val currentLatency by latency.collectAsState()
+    val latencyMs = currentLatency
+    val ready by connected.collectAsState()
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
             modifier = Modifier
@@ -963,6 +1222,8 @@ private fun TerminalTopBar(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                         )
+                        !ready -> Text("· " + stringResource(R.string.connection_connecting),
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         latencyMs != null -> Text(
                             "· $latencyMs ms",
                             fontFamily = MokeMono,
@@ -971,17 +1232,18 @@ private fun TerminalTopBar(
                             color = latencyColor(latencyMs),
                             maxLines = 1,
                         )
-                        showLatency -> Text("· …", fontFamily = MokeMono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        showLatency -> Text("· " + stringResource(R.string.connection_ready), fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary, maxLines = 1)
                         else -> {}
                     }
                 }
             }
-            // 端口转发：只在有转发时出现（交互原则 P1），角标 = 转发条数；点开即转发面板。
-            if (forwardCount > 0) {
+            // Keep manual forwarding one tap away, including before the first service is discovered.
+            if (forwardAvailable) {
                 IconButton(onClick = onOpenForwards) {
                     BadgedBox(
                         badge = {
-                            Badge(
+                            if (forwardCount > 0) Badge(
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                             ) { Text(forwardCount.toString()) }
@@ -990,6 +1252,10 @@ private fun TerminalTopBar(
                         Icon(Icons.Filled.SwapHoriz, contentDescription = stringResource(R.string.menu_port_forward), tint = MaterialTheme.colorScheme.primary)
                     }
                 }
+            }
+            IconButton(onClick = onRead) {
+                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = stringResource(if (reading) R.string.reader_live else R.string.reader_open),
+                    tint = if (reading) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             // tmux 入口（⋮ 左侧）：远端**装了 tmux 就常驻**（零会话也能从面板新建），没装则完全不出现。
             // 角标只在有会话时显示会话数，避免挂一个「0」在那里。
@@ -1036,13 +1302,17 @@ private fun TerminalTopBar(
                         leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onOpenFiles() },
                     )
-                    // 端口转发的主入口（交互原则 P2）；顶栏图标与 localhost 链接都只是它的快捷方式。
-                    DropdownMenuItem(
+                    if (forwardAvailable) DropdownMenuItem(
                         text = { Text(stringResource(R.string.menu_port_forward), style = MaterialTheme.typography.bodyMedium) },
                         leadingIcon = { Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onOpenForwards() },
                     )
                     HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(stringResource(if (compactKeys) R.string.keys_full else R.string.keys_compact)) },
+                        leadingIcon = { Icon(Icons.Filled.KeyboardAlt, contentDescription = null) },
+                        onClick = { menuOpen = false; onToggleCompactKeys() },
+                    )
                     // 字号步进（点 ± 不关闭菜单，便于连续调整）。
                     Row(
                         modifier = Modifier.padding(start = 16.dp, end = 8.dp),
@@ -1070,6 +1340,7 @@ private fun TerminalTopBar(
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.show_keyboard), style = MaterialTheme.typography.bodyMedium) },
                         leadingIcon = { Icon(Icons.Filled.Keyboard, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        enabled = !reading,
                         onClick = { menuOpen = false; onShowKeyboard() },
                     )
                     // 键盘模式：厂商安全键盘挡住中文候选时，在这里就近换一档（副标题显示当前档）。
@@ -1100,10 +1371,10 @@ private fun TerminalTopBar(
                         onClick = { menuOpen = false; onToggleExtraKeys() },
                     )
                     HorizontalDivider()
-                    // 关闭连接：结束会话并返回。
+                    val exitColor = if (exit.destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.close_connection), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
+                        text = { Text(stringResource(exit.label), style = MaterialTheme.typography.bodyMedium, color = exitColor) },
+                        leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = exitColor, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onClose() },
                     )
                 }

@@ -174,7 +174,9 @@ public class TextSelectionHandleView extends View {
                 int x1 = coords[0] + mPointX;
                 int y1 = coords[1] + mPointY;
                 if (mHandle != null)
-                    mHandle.update(x1, y1, getWidth(), getHeight());
+                    // The terminal can draw before the popup's first layout.
+                    // Its View is then 0x0; preserve the drawable's real size.
+                    mHandle.update(x1, y1, mHandleWidth, mHandleHeight);
             } else {
                 show();
             }

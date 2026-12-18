@@ -1,171 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.briqt.moke.terminal
 
+import com.briqt.moke.data.Host
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import net.schmizz.sshj.SSHClient
-import net.schmizz.sshj.connection.channel.direct.LocalPortForwarder
-import net.schmizz.sshj.connection.channel.direct.Parameters
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 
-/**
- * 能为端口转发提供一条已认证 SSH 连接的传输。
- *
- * SSH 会话借用自己的连接；mosh 会话借用它的 SSH 控制连接——借用期间控制连接不得被空闲回收，
- * 最后一个转发停止后 [releaseForwardClient] 归还，恢复回收（不长期挂着 TCP 才符合 mosh 的初衷）。
- */
+/** SSH reuses its authenticated session. Mosh holds its control client only during traffic. */
 interface ForwardCapable {
-    /** 借一条可用于 direct-tcpip 的连接（可能阻塞：mosh 需要时会现建控制连接）；不可用返回 null。 */
     fun acquireForwardClient(): SSHClient?
-
-    /** 归还一次 [acquireForwardClient]。 */
     fun releaseForwardClient()
 }
 
-/**
- * 一个会话上的本地端口转发（-L）：手机 `127.0.0.1:localPort` → 远端 `remoteHost:remotePort`。
- *
- * 只监听回环地址，不暴露给局域网。连接断了（网络切换、mosh 控制连接被掐）转发随之失效，
- * 条目保留为 [State.FAILED]，由用户在面板里重试或停止。
- */
-class PortForwards(private val transport: ForwardCapable) {
-
+class PortForwards(host: Host) {
+    enum class Mode { AUTOMATIC, LIST, OFF }
+    enum class Source { FIXED, MANUAL, AUTOMATIC }
     enum class State { ACTIVE, FAILED }
+    enum class Issue { IN_USE, BIND, REMOTE, DISCONNECTED, PAUSED }
+    enum class Discovery { IDLE, ACTIVE, UNAVAILABLE }
 
-    /** [parsePorts] 的结果：合法端口（去重保序）与无法识别的原文片段。 */
+    data class Rule(val remote: Int, val local: Int? = null) {
+        init {
+            require(remote in 1..65535 && (local == null || local in 1..65535))
+        }
+        override fun toString() = if (local == null) remote.toString() else "$remote:$local"
+    }
+    data class Rules(val items: List<Rule>, val invalid: List<String>)
     data class Parsed(val ports: List<Int>, val invalid: List<String>)
 
-    data class Entry(val remotePort: Int, val remoteHost: String, val localPort: Int, val state: State) {
-        /** 在手机上访问这条转发的地址。 */
-        val localUrl: String get() = "http://127.0.0.1:$localPort/"
+    data class Settings(val mode: Mode, val fixed: List<Rule>, val ignored: Set<Int>) {
+        fun applyTo(host: Host) = host.copy(
+            discoverPorts = mode != Mode.OFF, confirmPorts = mode == Mode.LIST,
+            forwardPorts = fixed.joinToString(", "), ignoredPorts = ignored.joinToString(", "),
+        )
+
+        fun withRule(rule: Rule, remember: Boolean): Settings {
+            val rest = fixed.filter { it.remote != rule.remote }
+            return copy(fixed = if (remember) rest + rule else rest)
+        }
+
+        companion object {
+            fun from(host: Host) = Settings(
+                when {
+                    !host.discoverPorts -> Mode.OFF
+                    host.confirmPorts -> Mode.LIST
+                    else -> Mode.AUTOMATIC
+                },
+                parseRules(host.forwardPorts).items,
+                parsePorts(host.ignoredPorts).ports.toSet(),
+            )
+        }
     }
 
-    private class Running(val forwarder: LocalPortForwarder, val socket: ServerSocket, @Volatile var stopped: Boolean = false)
+    data class Entry(
+        val rule: Rule,
+        val remoteHost: String,
+        val localPort: Int,
+        val source: Source,
+        val process: String = "",
+        val issue: Issue? = null,
+    ) {
+        val remotePort get() = rule.remote
+        val state get() = if (localPort > 0) State.ACTIVE else State.FAILED
+        val localUrl get() = "http://127.0.0.1:$localPort/"
+    }
 
+    private val sshPort = host.port
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
-    val entries: StateFlow<List<Entry>> = _entries.asStateFlow()
+    val entries = _entries.asStateFlow()
+    private val _stopped = MutableStateFlow<List<Entry>>(emptyList())
+    val stopped = _stopped.asStateFlow()
+    private val _paused = MutableStateFlow(false)
+    val paused = _paused.asStateFlow()
+    private val _connections = MutableStateFlow(0)
+    val connections = _connections.asStateFlow()
+    private val _settings = MutableStateFlow(Settings.from(host))
+    val settings = _settings.asStateFlow()
+    private val _candidates = MutableStateFlow<List<PortDiscovery.Service>>(emptyList())
+    val candidates = _candidates.asStateFlow()
+    private val _discovery = MutableStateFlow(Discovery.IDLE)
+    val discovery = _discovery.asStateFlow()
 
-    private val running = HashMap<Int, Running>()
-    private val lock = Any()
+    private val listeners = mutableMapOf<Int, ForwardListener>()
+    private val owners = linkedMapOf<ForwardCapable, () -> List<PortDiscovery.Service>?>()
+    private val refreshSignal = Channel<Unit>(Channel.CONFLATED)
+    private var discoveryJob: Job? = null
+    private var suspended = emptyList<Entry>()
+    private var revision = 0L
 
-    /**
-     * 转发远端 [remotePort]（阻塞，勿在主线程调用）。已有同一远端端口的活动转发时直接复用。
-     * [localPort] 为空或被占用时由系统分配。返回实际的本地端口；失败返回 null。
-     */
-    fun start(remotePort: Int, localPort: Int? = null, remoteHost: String = DEFAULT_REMOTE_HOST): Int? {
-        synchronized(lock) {
-            _entries.value.firstOrNull { it.remotePort == remotePort && it.state == State.ACTIVE }?.let { return it.localPort }
+    /** Only established connections participate, even when an occupied terminal is awaiting takeover. */
+    @Synchronized
+    internal fun connect(owner: ForwardCapable, scan: () -> List<PortDiscovery.Service>?) {
+        if (owners.put(owner, scan) != null) return
+        _connections.value = owners.size
+        if (owners.size == 1) {
+            applyFixed()
+            restartDiscovery()
         }
-        val client = runCatching { transport.acquireForwardClient() }.getOrNull() ?: return fail(remotePort, remoteHost, localPort)
-        val socket = runCatching { bind(localPort) }.getOrElse {
-            transport.releaseForwardClient()
-            return fail(remotePort, remoteHost, localPort)
+    }
+
+    @Synchronized
+    internal fun disconnect(owner: ForwardCapable) {
+        if (owners.remove(owner) == null) return
+        _connections.value = owners.size
+        if (owners.isEmpty()) {
+            releaseListeners()
+            suspended = emptyList()
+            _stopped.value = emptyList()
+            _paused.value = false
         }
-        val forwarder = runCatching {
-            client.newLocalPortForwarder(Parameters(LOOPBACK, socket.localPort, remoteHost, remotePort), socket)
-        }.getOrElse {
-            runCatching { socket.close() }
-            transport.releaseForwardClient()
-            return fail(remotePort, remoteHost, localPort)
-        }
-        val r = Running(forwarder, socket)
-        synchronized(lock) {
-            running.put(remotePort, r)?.let { old -> stopRunning(old) }
-            upsert(Entry(remotePort, remoteHost, socket.localPort, State.ACTIVE))
-        }
-        Thread({
-            runCatching { forwarder.listen() }
-            // listen 返回 = 被停止或连接断了；前者由 stop 收尾，后者标记失败并归还连接。
-            if (!r.stopped) {
-                synchronized(lock) {
-                    if (running[remotePort] === r) {
-                        running.remove(remotePort)
-                        _entries.update { list -> list.map { if (it.remotePort == remotePort) it.copy(state = State.FAILED) else it } }
-                    }
+        restartDiscovery()
+    }
+
+    fun refresh() { refreshSignal.trySend(Unit) }
+
+    private fun restartDiscovery() {
+        val epoch = ++revision
+        discoveryJob?.cancel()
+        _candidates.value = emptyList()
+        _discovery.value = Discovery.IDLE
+        if (_paused.value || _settings.value.mode == Mode.OFF) return
+        val scan = owners.values.firstOrNull() ?: return
+        refreshSignal.tryReceive()
+        discoveryJob = CoroutineScope(Dispatchers.IO).launch {
+            while (isActive) {
+                val services = try { scan() } catch (_: IOException) { null }
+                synchronized(this@PortForwards) {
+                    if (epoch != revision) return@launch
+                    _discovery.value = if (services == null) Discovery.UNAVAILABLE else Discovery.ACTIVE
+                    if (services != null) reconcile(services)
                 }
-                runCatching { socket.close() }
-                transport.releaseForwardClient()
-            }
-        }, "moke-fwd-$remotePort").apply { isDaemon = true }.start()
-        return socket.localPort
-    }
-
-    /** 停止并移除一条转发（含失败条目）。 */
-    fun stop(remotePort: Int) {
-        synchronized(lock) {
-            running.remove(remotePort)?.let { stopRunning(it) }
-            _entries.update { list -> list.filterNot { it.remotePort == remotePort } }
-        }
-    }
-
-    /** 会话关闭时收尾。 */
-    fun stopAll() {
-        synchronized(lock) {
-            running.values.forEach { stopRunning(it) }
-            running.clear()
-            _entries.value = emptyList()
-        }
-    }
-
-    private fun stopRunning(r: Running) {
-        if (r.stopped) return
-        r.stopped = true
-        runCatching { r.forwarder.close() }
-        runCatching { r.socket.close() }
-        transport.releaseForwardClient()
-    }
-
-    private fun upsert(e: Entry) {
-        _entries.update { list -> if (list.any { it.remotePort == e.remotePort }) list.map { if (it.remotePort == e.remotePort) e else it } else list + e }
-    }
-
-    private fun fail(remotePort: Int, remoteHost: String, localPort: Int?): Int? {
-        synchronized(lock) { upsert(Entry(remotePort, remoteHost, localPort ?: 0, State.FAILED)) }
-        return null
-    }
-
-    /** 优先用指定的本地端口；被占用（或未指定）时交给系统分配。 */
-    private fun bind(localPort: Int?): ServerSocket {
-        if (localPort != null) {
-            runCatching {
-                return ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(LOOPBACK, localPort)) }
+                withTimeoutOrNull(5000) { refreshSignal.receive() }
             }
         }
-        return ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(LOOPBACK, 0)) }
+    }
+
+    private fun reconcile(services: List<PortDiscovery.Service>) {
+        val prefs = _settings.value
+        val excluded = prefs.ignored + sshPort + prefs.fixed.map { it.remote } + _stopped.value.map { it.remotePort }
+        val available = services.filterNot { it.port in excluded }
+        val automatic = available.filter { prefs.mode == Mode.AUTOMATIC && it.automatic }.associateBy { it.port }
+        _entries.value.filter { it.source == Source.AUTOMATIC && automatic[it.remotePort]?.host != it.remoteHost }
+            .forEach { remove(it.remotePort) }
+        automatic.values.forEach { service ->
+            if (_entries.value.none { it.remotePort == service.port && (it.source != Source.AUTOMATIC || it.state == State.ACTIVE) })
+                bind(Rule(service.port), service.host, Source.AUTOMATIC, service.process)
+        }
+        _candidates.value = available.filterNot { it.port in automatic }
+    }
+
+    @Synchronized
+    fun configure(prefs: Settings) {
+        val previous = _settings.value
+        if (previous == prefs) return
+        _settings.value = prefs
+        val desired = prefs.fixed.associateBy { it.remote }
+        _entries.value.filter {
+            (it.source == Source.FIXED && it.remotePort !in desired) ||
+                (it.source == Source.AUTOMATIC && (prefs.mode != Mode.AUTOMATIC || it.remotePort in prefs.ignored))
+        }.forEach { remove(it.remotePort) }
+        // Keep a stop across unrelated settings edits. A newly configured rule
+        // for that port is an explicit request to start it again.
+        _stopped.value = _stopped.value.filter { stopped ->
+            val rule = desired[stopped.remotePort]
+            if (rule == null) stopped.source != Source.FIXED else rule in previous.fixed
+        }
+        if (!_paused.value && owners.isNotEmpty()) applyFixed()
+        restartDiscovery()
+    }
+
+    private fun applyFixed() {
+        _settings.value.fixed.sortedBy { it.local == null }.forEach { rule ->
+            if (_stopped.value.none { it.remotePort == rule.remote }) {
+                val existing = entry(rule.remote)
+                bind(rule, existing?.remoteHost ?: DEFAULT_REMOTE_HOST, Source.FIXED, existing?.process.orEmpty())
+            }
+        }
+    }
+
+    @Synchronized
+    fun pause() {
+        if (_paused.value) return
+        _paused.value = true
+        suspended = _entries.value.filter { it.source == Source.MANUAL }
+        releaseListeners()
+        restartDiscovery()
+    }
+
+    @Synchronized
+    fun resume() {
+        if (!_paused.value || owners.isEmpty()) return
+        _paused.value = false
+        applyFixed()
+        suspended.sortedBy { it.rule.local == null }.forEach {
+            if (entry(it.remotePort) == null) bind(it.rule, it.remoteHost, it.source, it.process)
+        }
+        suspended = emptyList()
+        restartDiscovery()
+    }
+
+    /** A clicked URL reuses the actual mapping. It must not silently override a fixed rule. */
+    @Synchronized
+    fun start(remotePort: Int): Int? {
+        val old = entry(remotePort)
+        if (old?.state == State.ACTIVE) return old.localPort
+        val saved = _settings.value.fixed.firstOrNull { it.remote == remotePort }
+        val stopped = _stopped.value.firstOrNull { it.remotePort == remotePort }
+        val rule = saved ?: stopped?.rule ?: old?.rule ?: Rule(remotePort)
+        val result = add(rule, stopped?.remoteHost ?: old?.remoteHost ?: DEFAULT_REMOTE_HOST)
+        return result.localPort.takeIf { it > 0 && result.issue == null }
+    }
+
+    @Synchronized
+    fun add(rule: Rule, host: String = DEFAULT_REMOTE_HOST, temporary: Boolean = false,
+            reportFailure: Boolean = true): Entry {
+        val source = if (!temporary && rule in _settings.value.fixed) Source.FIXED else Source.MANUAL
+        // The add/edit form owns the error until it closes. A failed attempt must
+        // not create a duplicate row that blocks the next attempt.
+        val result = bind(rule, host, source, reportFailure = reportFailure)
+        if (result.state == State.ACTIVE) _stopped.value = _stopped.value.filterNot { it.remotePort == rule.remote }
+        return result
+    }
+
+    @Synchronized
+    fun restart(item: Entry) {
+        val result = bind(item.rule, item.remoteHost, item.source, item.process)
+        if (result.state == State.ACTIVE || entry(item.remotePort) != null)
+            _stopped.value = _stopped.value.filterNot { it.remotePort == item.remotePort }
+    }
+
+    @Synchronized
+    fun stop(port: Int) {
+        val old = entry(port) ?: return
+        _stopped.value = _stopped.value.filterNot { it.remotePort == port } + old
+        _candidates.value = _candidates.value.filterNot { it.port == port }
+        remove(port)
+    }
+
+    private fun entry(port: Int) = _entries.value.firstOrNull { it.remotePort == port }
+
+    private fun update(item: Entry) {
+        _entries.value = (_entries.value.filterNot { it.remotePort == item.remotePort } + item)
+            .sortedWith(compareBy<Entry> { it.issue == null }.thenBy { it.source.ordinal }.thenBy { it.remotePort })
+    }
+
+    private fun remove(port: Int) {
+        listeners.remove(port)?.close()
+        _entries.value = _entries.value.filterNot { it.remotePort == port }
+    }
+
+    private fun releaseListeners() {
+        listeners.values.forEach { it.close() }
+        listeners.clear()
+        _entries.value = emptyList()
+    }
+
+    private fun bind(rule: Rule, host: String, source: Source, process: String = "", reportFailure: Boolean = true): Entry {
+        val port = rule.remote
+        val old = entry(port)
+        val desired = Entry(rule, host, 0, source, process)
+        if (owners.isEmpty()) return desired.copy(issue = Issue.DISCONNECTED)
+        if (_paused.value) return desired.copy(issue = Issue.PAUSED)
+        if (old?.state == State.ACTIVE && old.remoteHost == host && (rule.local == old.localPort ||
+                (rule.local == null && (old.rule.local == null || old.localPort == port)))) {
+            // Re-selecting the working address clears a rejected local change.
+            // A remote reachability warning belongs to the connection, not the edit.
+            val active = old.copy(rule = rule, source = source, process = process,
+                issue = old.issue?.takeIf { it == Issue.REMOTE })
+            update(active)
+            return active.copy(issue = null)
+        }
+        // Acquire the replacement listener before touching any in-flight requests.
+        val socket = try {
+            bindLocalSocket(port, rule.local)
+        } catch (_: IOException) {
+            val failed = desired.copy(issue = if (rule.local == null) Issue.BIND else Issue.IN_USE)
+            if (reportFailure) {
+                if (old?.state != State.ACTIVE) update(failed)
+                else if (source == Source.FIXED) update(old.copy(issue = failed.issue, rule = rule, source = source))
+            }
+            return failed
+        }
+        val listener = ForwardListener(socket, host, port, transport = {
+            synchronized(this) { owners.keys.firstOrNull() }
+        }, onStatus = { sourceListener, ok ->
+            synchronized(this) {
+                if (listeners[port] === sourceListener) entry(port)?.let {
+                    if (it.issue == Issue.REMOTE || it.issue == null) update(it.copy(issue = if (ok) null else Issue.REMOTE))
+                }
+            }
+        }, onFailure = { failed ->
+            synchronized(this) {
+                if (listeners[port] === failed) {
+                    listeners.remove(port)?.close()
+                    entry(port)?.let { update(it.copy(localPort = 0, issue = Issue.BIND)) }
+                }
+            }
+        })
+        listeners.put(port, listener)?.close()
+        return desired.copy(localPort = listener.localPort).also { update(it); listener.listen() }
     }
 
     companion object {
         private const val LOOPBACK = "127.0.0.1"
-
-        /**
-         * 远端目标默认用 `localhost`，交给远端 sshd 解析：dev server 常只监听 `::1`（Node 17+ 上
-         * `localhost` 先解析成 IPv6），写死 `127.0.0.1` 会连不上。
-         */
         const val DEFAULT_REMOTE_HOST = "localhost"
+        private val separators = Regex("[,，\\s]+")
+        internal fun port(value: String): Int? =
+            value.takeIf { it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..65535 }
 
-        /**
-         * 解析"连接后自动转发的端口"：逗号 / 空白分隔，去重保序。非法项（非数字、越界）放进 invalid，
-         * 由编辑页提示，不静默丢弃。
-         */
-        fun parsePorts(text: String): Parsed {
-            val ports = LinkedHashSet<Int>()
-            val invalid = ArrayList<String>()
-            text.split(',', '\uFF0C', ' ', '\t', '\n').map { it.trim() }.filter { it.isNotEmpty() }.forEach { token ->
-                val p = token.toIntOrNull()
-                if (p != null && p in 1..65535) ports.add(p) else invalid.add(token)
+        fun parseRules(text: String, mappings: Boolean = true): Rules {
+            val rules = linkedMapOf<Int, Rule>()
+            val invalid = mutableListOf<String>()
+            for (token in text.trim().split(separators).filter { it.isNotEmpty() }) {
+                val fields = token.split(':', '：')
+                val remote = port(fields.first())
+                val local = fields.getOrNull(1)?.let(::port)
+                if (remote == null || fields.size > 2 || (fields.size == 2 && (!mappings || local == null))) {
+                    invalid += token
+                    continue
+                }
+                val rule = Rule(remote, local)
+                if (rules[remote] == rule) continue
+                if (remote in rules || (local != null && rules.values.any { it.local == local })) invalid += token
+                else rules[remote] = rule
             }
-            return Parsed(ports.toList(), invalid)
+            return Rules(rules.values.toList(), invalid)
         }
 
-        /** 本机回环链接要转发的远端端口；没写端口时按协议默认（http 80 / https 443）。非本机链接返回 null。 */
+        fun parsePorts(text: String): Parsed = parseRules(text, mappings = false)
+            .let { Parsed(it.items.map(Rule::remote), it.invalid) }
+
+        internal fun bindLocalSocket(remotePort: Int, localPort: Int? = null): ServerSocket {
+            require(remotePort in 1..65535 && (localPort == null || localPort in 1..65535))
+            fun bind(port: Int): ServerSocket {
+                val socket = ServerSocket()
+                try {
+                    socket.reuseAddress = true
+                    socket.bind(InetSocketAddress(LOOPBACK, port))
+                    return socket
+                } catch (e: Exception) {
+                    runCatching { socket.close() }
+                    throw e
+                }
+            }
+            if (localPort != null) return bind(localPort)
+            return try { bind(remotePort) } catch (_: IOException) { bind(0) }
+        }
+
         fun remotePortOf(url: String): Int? {
             if (!TerminalLinks.isLocal(url)) return null
             val scheme = url.substringBefore("://").lowercase()
             val authority = url.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
-            val portText = if (authority.startsWith("[")) authority.substringAfter(']', "").removePrefix(":") else authority.substringAfter(':', "")
-            return portText.toIntOrNull() ?: if (scheme == "https") 443 else 80
+            val suffix = if (authority.startsWith("[")) authority.substringAfter(']', "?")
+                else authority.removePrefix(authority.substringBefore(':'))
+            return when {
+                suffix.isEmpty() -> if (scheme == "https") 443 else 80
+                suffix.startsWith(':') -> port(suffix.drop(1))
+                else -> null
+            }
         }
 
         /**

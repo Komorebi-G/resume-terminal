@@ -5,13 +5,18 @@ package com.briqt.moke.terminal
 import android.content.Context
 import com.briqt.moke.R
 import com.briqt.moke.data.Host
+import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.localized
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,7 +50,7 @@ class TermSession(
     /** 用户自定义标题：非空则优先级最高，完全覆盖动态标题。 */
     val customTitle: MutableStateFlow<String?>,
     private val displayTitleState: MutableStateFlow<String>,
-    /** 传输是否仍存活（false = 会话已结束）。 */
+    /** 手机传输是否仍存活；false 只表示连接结束，远端持久终端另行核对。 */
     val alive: StateFlow<Boolean>,
     /** 实时网络往返延迟（ms，null=未知/不适用）。 */
     val latency: StateFlow<Int?>,
@@ -61,7 +66,21 @@ class TermSession(
     /** Name of the remote persistent PTY. Reconnects use this instead of starting a new shell. */
     val remoteZmxName: MutableStateFlow<String?>,
     val startedAt: Long,
+    val workspace: TerminalWorkspace = TerminalWorkspace(),
+    val connected: MutableStateFlow<Boolean> = MutableStateFlow(true),
+    val remoteZmxHostId: MutableStateFlow<String?> = MutableStateFlow(null),
+    /** null = not checked; false only after a successful remote listing confirms absence. */
+    val remoteZmxRunning: MutableStateFlow<Boolean?> = MutableStateFlow(null),
+    val forwards: PortForwards? = null,
 ) {
+    /** Match the actual transport route, including changes to a saved jump host. */
+    fun usesConnection(host: Host, jumpHost: Host?): Boolean =
+        this.host.hasSameConnectionAs(host) && when {
+            this.jumpHost == null -> jumpHost == null
+            jumpHost == null -> false
+            else -> this.jumpHost.hasSameConnectionAs(jumpHost)
+        }
+
     /** 最终展示标题：customTitle 优先；复制标记仅作临时冲突消歧。 */
     val displayTitle: StateFlow<String> = displayTitleState.asStateFlow()
 
@@ -73,6 +92,8 @@ class TermSession(
     val tmuxMutex = Mutex()
     val zmxState: MutableStateFlow<ZmxUiState> = MutableStateFlow(ZmxUiState())
     val zmxMutex = Mutex()
+    val zmxOccupancy = MutableStateFlow<ZmxOccupancy?>(null)
+    val takenBy = MutableStateFlow<String?>(null)
 
     /**
      * 远端协商出的可用 TERM（[Tmux.DISCOVER_CMD] 的产物）；null=还没探测/远端无判定工具。
@@ -92,9 +113,6 @@ class TermSession(
      * 结束条据此说「连接失败」并给出「编辑主机」——两种结束给同一句「会话已结束」，用户分不清该干什么。
      */
     val connectFailed = MutableStateFlow(false)
-
-    /** 本会话上的本地端口转发（SSH 借会话连接，mosh 借控制连接）。 */
-    val forwards: PortForwards? = (transport as? ForwardCapable)?.let { PortForwards(it) }
 
     /** 设自定义标题（空白视为清除，回落到动态标题）。 */
     fun setCustomTitle(t: String?) { customTitle.value = t?.trim()?.ifBlank { null } }
@@ -133,8 +151,19 @@ class TermSession(
 class SessionManager(context: Context) {
 
     private val appContext = context.applicationContext
+    val workspaces = TerminalWorkspaceStore(appContext)
     // 常驻作用域：监听动态/自定义标题并实时重新计算冲突消歧（与整个 app 同生命周期）。
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val titleObservers = mutableMapOf<String, Job>()
+    private val forwardObservers = mutableMapOf<String, Job>()
+    private val discoveryCommand by lazy {
+        appContext.assets.open("companion/discover-ports.py").bufferedReader().use { PortDiscovery.command(it.readText()) }
+    }
+
+    suspend fun configureForwards(host: Host) {
+        val groups = _sessions.value.filter { it.host.sameForwardTarget(host) }.mapNotNull { it.forwards }.distinct()
+        kotlinx.coroutines.withContext(Dispatchers.IO) { groups.forEach { it.configure(PortForwards.Settings.from(host)) } }
+    }
 
     private val _sessions = MutableStateFlow<List<TermSession>>(emptyList())
     val sessions: StateFlow<List<TermSession>> = _sessions.asStateFlow()
@@ -153,13 +182,30 @@ class SessionManager(context: Context) {
         jumpHost: Host? = null,
         carryFrom: TermSession? = null,
         initialTitle: String? = null,
+        initialCustomTitle: String? = null,
         remoteTmuxId: String? = null,
         remoteTmuxName: String? = null,
         remoteZmxName: String? = null,
+        remoteZmxHostId: String? = null,
         startupCommand: String? = null,
+        workspace: TerminalWorkspace? = null,
     ): TermSession {
+        // Keep one local entry per persistent terminal, including disconnected
+        // attachments and multiple saved SSH addresses for the same server.
+        val replaced = if (remoteZmxName != null || remoteTmuxName != null) {
+            _sessions.value.filter {
+                (remoteZmxName != null && it.remoteZmxName.value == remoteZmxName &&
+                    sameZmxHost(it, host.id, remoteZmxHostId)) ||
+                    (remoteTmuxName != null && it.host.id == host.id &&
+                        it.remoteTmuxName.value == remoteTmuxName)
+            }
+        } else emptyList()
+        val knownZmxHostId = remoteZmxHostId ?: replaced.lastOrNull {
+            it.usesConnection(host, jumpHost)
+        }?.remoteZmxHostId?.value
+        replaced.forEach { close(it.id) }
         val baseTitle = baseTitleOf(host)
-        val initialCustom = carryFrom?.customTitle?.value
+        val initialCustom = initialCustomTitle ?: carryFrom?.customTitle?.value
         val mark = if (carryFrom != null) nextCopyMark(host.id) else null
 
         // 基座 = 会话固有身份（tmux 会话名或 user@host）：动态标题被远端清空时回落到它。
@@ -169,11 +215,12 @@ class SessionManager(context: Context) {
         val initialDisplay = TermSession.composeTitle(host.useMosh, title.value, initialCustom, titleBase)
         val displayTitle = MutableStateFlow(initialDisplay)
         val alive = MutableStateFlow(true)
+        val connected = MutableStateFlow(false)
         val latency = MutableStateFlow<Int?>(null)
         val zmxName = MutableStateFlow(remoteZmxName)
         val controller = TerminalController(
             context = appContext,
-            onFinished = { alive.value = false; latency.value = null },
+            onFinished = { alive.value = false; connected.value = false; latency.value = null },
             // 空标题（远端程序退出时常发的空 OSC）当作「清除」处理，回落基座；
             // 早期实现直接忽略，结果标题一直挂着上一个程序的名字。
             onTitle = { t -> title.value = if (t.isNullOrBlank()) {
@@ -195,8 +242,9 @@ class SessionManager(context: Context) {
             )
         }
         val session = TerminalSession(transport, 2000, controller)
+        val sessionId = UUID.randomUUID().toString()
         val ts = TermSession(
-            id = UUID.randomUUID().toString(),
+            id = sessionId,
             host = host,
             controller = controller,
             session = session,
@@ -214,7 +262,44 @@ class SessionManager(context: Context) {
             remoteTmuxName = MutableStateFlow(remoteTmuxName),
             remoteZmxName = zmxName,
             startedAt = System.currentTimeMillis(),
+            workspace = workspace ?: workspaces.workspace(host.id,
+                if (remoteZmxName != null) SessionPersistence.ZMX else if (remoteTmuxName != null) SessionPersistence.TMUX else SessionPersistence.NONE,
+                remoteZmxName ?: remoteTmuxName ?: sessionId),
+            connected = connected,
+            remoteZmxHostId = MutableStateFlow(knownZmxHostId),
+            forwards = _sessions.value.firstOrNull { existing ->
+                existing.alive.value && existing.host.sameForwardTarget(host) && when {
+                    existing.jumpHost == null -> jumpHost == null
+                    jumpHost == null -> false
+                    else -> existing.jumpHost.sameForwardTarget(jumpHost)
+                }
+            }?.forwards ?: PortForwards(host),
         )
+        if (workspace == null) replaced.lastOrNull()?.let { inheritZmxDraft(ts.workspace, it.workspace) }
+        controller.onZmxFallback = { zmxName.value = null; ts.connected.value = true }
+        controller.onZmxNotice = { notice ->
+            when (notice) {
+                is ZmxNotice.Busy -> {
+                    ts.connected.value = false
+                    ts.zmxOccupancy.value = notice.occupancy
+                }
+                ZmxNotice.Attached -> {
+                    ts.zmxOccupancy.value = null
+                    ts.remoteZmxRunning.value = true
+                    ts.connected.value = true
+                    scope.launch { deduplicateZmx(ts) }
+                }
+                is ZmxNotice.Taken -> {
+                    ts.zmxOccupancy.value = null
+                    ts.connected.value = false
+                    ts.remoteZmxRunning.value = true
+                    ts.takenBy.value = notice.device
+                }
+            }
+        }
+        val onConnected: () -> Unit = { if (zmxName.value == null) ts.connected.value = true }
+        if (transport is SshTransport) transport.onEstablished = onConnected
+        if (transport is MoshTransport) transport.onEstablished = onConnected
         // 结束文案按本会话的真实处境说：确认附加在 tmux 上、又是正常退出（detach 就是 code 0），
         // 屏幕上写「会话结束」会和界面上「已离开 tmux，远端会话仍在运行」自相矛盾。
         session.sessionStatusText = object : TerminalSession.StatusText {
@@ -224,7 +309,9 @@ class SessionManager(context: Context) {
             }
 
             override fun sessionEnded(exitCode: Int): String =
-                if (exitCode == 0 && ts.remoteZmxName.value != null) {
+                if (ts.takenBy.value != null) {
+                    appContext.localized(R.string.zmx_taken_by, ts.takenBy.value!!)
+                } else if (ts.remoteZmxName.value != null) {
                     appContext.localized(R.string.term_left_zmx)
                 } else if (exitCode == 0 && ts.tmuxAttached.value == true) {
                     appContext.localized(R.string.term_left_tmux)
@@ -232,13 +319,23 @@ class SessionManager(context: Context) {
                     TerminalSession.statusText.sessionEnded(exitCode)
                 }
         }
-        // 主机级"连接后自动转发的端口"：连上之后在后台建好（mosh 要现建控制连接，不能占传输线程）。
-        val autoPorts = PortForwards.parsePorts(host.forwardPorts).ports
-        if (autoPorts.isNotEmpty()) {
-            val onUp: () -> Unit = { scope.launch(Dispatchers.IO) { autoPorts.forEach { ts.forwards?.start(it) } } }
-            when (transport) {
-                is SshTransport -> transport.onEstablished = onUp
-                is MoshTransport -> transport.onEstablished = onUp
+        // Only join after authentication and, for zmx, confirmed attachment. The last
+        // live terminal closes the group, including hosts with discovery disabled.
+        val forwards = ts.forwards
+        if (forwards != null) {
+            forwardObservers[ts.id] = scope.launch(Dispatchers.IO) {
+                try {
+                    combine(ts.alive, ts.connected) { running, online -> online.takeIf { running } }
+                        .takeWhile { it != null }
+                        .distinctUntilChanged()
+                        .collect { online ->
+                            if (online == true) forwards.connect(transport) {
+                                transport.exec(discoveryCommand, 4000)?.let(PortDiscovery::parse)
+                            } else forwards.disconnect(transport)
+                        }
+                } finally {
+                    forwards.disconnect(transport)
+                }
             }
         }
         // 响铃 / 通知序列 → 用户不在这个会话里时发系统通知（开关默认关闭，见 TerminalAlerts）。
@@ -246,7 +343,7 @@ class SessionManager(context: Context) {
         // 有输出即刷新会话最后活动时间（供"更新时间"排序）。
         controller.onActivity = { ts.lastActivityAt = System.currentTimeMillis() }
         _sessions.update { it + ts }
-        combine(title, customTitle) { _, _ -> Unit }
+        titleObservers[sessionId] = combine(title, customTitle) { _, _ -> Unit }
             .onEach { refreshDisplayTitles() }
             .launchIn(scope)
         refreshDisplayTitles()
@@ -264,17 +361,18 @@ class SessionManager(context: Context) {
         jumpHost: Host? = null,
         detachOthers: Boolean = false,
         term: String? = null,
+        host: Host = source.host,
     ): TermSession {
         if (!detachOthers) {
             _sessions.value.firstOrNull {
-                it.host.id == source.host.id &&
+                it.usesConnection(host, jumpHost) &&
                     (it.remoteTmuxName.value == target.name || it.remoteTmuxId.value == target.id) &&
                     it.alive.value
             }?.let { return it }
         }
 
         return open(
-            host = source.host,
+            host = host,
             jumpHost = jumpHost,
             initialTitle = "tmux · ${target.name}",
             // 选择器「新建」走同一条路（`new-session -A` 原子创建），此时还没有远端 ID；
@@ -290,17 +388,60 @@ class SessionManager(context: Context) {
     }
 
     /** A new SSH channel attaches to the named server PTY; opening another tab never types into it. */
-    fun openZmx(source: TermSession, name: String, jumpHost: Host? = null): TermSession {
+    fun openZmx(source: TermSession, name: String, jumpHost: Host? = null, host: Host = source.host): TermSession {
         _sessions.value.firstOrNull {
-            it.host.id == source.host.id && it.remoteZmxName.value == name && it.alive.value
+            it.usesConnection(host, jumpHost) && it.remoteZmxName.value == name && it.alive.value
         }?.let { return it }
         return open(
-            host = source.host,
+            host = host,
             jumpHost = jumpHost,
             initialTitle = name,
             remoteZmxName = name,
+            remoteZmxHostId = source.remoteZmxHostId.value,
             startupCommand = Zmx.attachCommand(name),
         )
+    }
+
+    private fun sameZmxHost(local: TermSession, hostId: String, remoteHostId: String?): Boolean =
+        if (local.remoteZmxHostId.value != null && remoteHostId != null)
+            local.remoteZmxHostId.value == remoteHostId
+        else local.host.id == hostId
+
+    /** Only successful discovery changes remote liveness; a broken SSH channel does not. */
+    fun reconcileZmx(source: TermSession, result: ZmxDiscovery.Ready) {
+        if (get(source.id) == null) return
+        val identity = result.hostId ?: source.remoteZmxHostId.value
+        source.remoteZmxHostId.value = identity
+        val locals = _sessions.value.filter { sameZmxHost(it, source.host.id, identity) }
+        locals.forEach { local ->
+            local.remoteZmxHostId.value = identity
+            local.remoteZmxName.value?.let { name ->
+                local.remoteZmxRunning.value = result.sessions.any { it.name == name }
+            }
+        }
+        locals.filter { it.remoteZmxName.value != null }.forEach { deduplicateZmx(it) }
+    }
+
+    private fun deduplicateZmx(source: TermSession) {
+        val name = source.remoteZmxName.value ?: return
+        if (get(source.id) == null) return
+        val matching = _sessions.value.filter {
+            it.remoteZmxName.value == name &&
+                sameZmxHost(it, source.host.id, source.remoteZmxHostId.value)
+        }
+        val latest = matching.maxByOrNull { it.startedAt } ?: return
+        val duplicates = matching.filter { it.id != latest.id }
+        duplicates.forEach { older ->
+            inheritZmxDraft(latest.workspace, older.workspace)
+            close(older.id)
+        }
+    }
+
+    private fun inheritZmxDraft(target: TerminalWorkspace, previous: TerminalWorkspace) {
+        if (target === previous) return
+        if (target.draft.value.text.isEmpty()) target.draft.value = previous.draft.value
+        if (target.savedDraft.value.text.isEmpty()) target.savedDraft.value = previous.savedDraft.value
+        target.persist()
     }
 
     /** 根据实时标题冲突派生复制标记；用户自定义标题具有绝对优先级。 */
@@ -402,7 +543,9 @@ class SessionManager(context: Context) {
     /** 关闭并从列表移除（关传输幂等）。 */
     fun close(id: String) {
         val ts = get(id) ?: return
-        ts.forwards?.let { f -> scope.launch(Dispatchers.IO) { f.stopAll() } }
+        titleObservers.remove(id)?.cancel()
+        forwardObservers.remove(id)?.cancel()
+        (ts.transport as? ForwardCapable)?.let { ts.forwards?.disconnect(it) }
         TerminalAlerts.cancel(appContext, id)
         runCatching { ts.session.finishIfRunning() }
         _sessions.update { list -> list.filterNot { it.id == id } }

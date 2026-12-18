@@ -17,6 +17,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -51,18 +52,36 @@ class MoshTransport(
     private val appContext = context.applicationContext
     private val nativeLibDir = appContext.applicationInfo.nativeLibraryDir
 
-    private var pfd: ParcelFileDescriptor? = null
-    private var ptyFd: Int = -1
-    private var pid: Int = -1
-    private var out: FileOutputStream? = null
+    private val lifecycleLock = Any()
+    private var latestSize: TerminalSize? = null
+    @Volatile private var bootstrapConnection: SshConnector.Connected? = null
+    @Volatile private var pfd: ParcelFileDescriptor? = null
+    @Volatile private var ptyFd: Int = -1
+    @Volatile private var pid: Int = -1
+    @Volatile private var out: FileOutputStream? = null
     private val writeExec = Executors.newSingleThreadExecutor()
+    private val inputWrites = ScrollWriteQueue({ action ->
+        if (!closed) {
+            try { writeExec.execute { if (!closed) action.run() } }
+            catch (e: RejectedExecutionException) { if (!closed) throw e }
+        }
+    }) { bytes ->
+        try { out?.write(bytes); out?.flush() } catch (_: Exception) {}
+    }
     @Volatile private var closed = false
     @Volatile private var childExited = false
     private val finishReported = AtomicBoolean(false)
 
     override fun start(session: TerminalSession, columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
+        synchronized(lifecycleLock) {
+            if (latestSize == null) latestSize = TerminalSize(columns, rows, cellWidthPixels, cellHeightPixels)
+        }
         Thread({
             try {
+                if (closed) {
+                    finish(session, 0)
+                    return@Thread
+                }
                 // 0) 先确认随包 native 组件在位——缺失时给出可读提示并结束，
                 //    绝不放行到 JNI（否则 System.loadLibrary 抛 UnsatisfiedLinkError 会使 app 闪退）。
                 val moshBin = File("$nativeLibDir/libmosh-client.so")
@@ -75,7 +94,7 @@ class MoshTransport(
 
                 // 1) SSH 引导：执行 mosh-server new，解析 MOSH CONNECT
                 feed(session, "\r\n" + appContext.localized(R.string.mosh_bootstrapping) + "\r\n")
-                val bootstrap = sshBootstrap()
+                val bootstrap = sshBootstrap { notice -> feed(session, "\r\n$notice\r\n") }
                 val connect = MoshBootstrap.parse(bootstrap)
                     ?: throw IllegalStateException(
                         appContext.localized(R.string.mosh_bootstrap_unparsed, bootstrap.trim())
@@ -97,22 +116,31 @@ class MoshTransport(
                     "HOME=${appContext.filesDir.absolutePath}",
                     "PATH=/system/bin",
                 )
-                val pidArr = IntArray(1)
-                val fd = JNI.createSubprocess(
-                    bin, appContext.filesDir.absolutePath,
-                    arrayOf("mosh-client", host.host, connect.port.toString()),
-                    env, pidArr, rows, columns, cellWidthPixels, cellHeightPixels,
-                )
-                ptyFd = fd
-                pid = pidArr[0]
-                if (pid > 0) onEstablished?.invoke()
-                val descriptor = ParcelFileDescriptor.adoptFd(fd)
-                pfd = descriptor
-                out = FileOutputStream(descriptor.fileDescriptor)
+                val accepted: Boolean
+                val descriptor: ParcelFileDescriptor
+                val stream: FileOutputStream
+                val childPid: Int
+                synchronized(lifecycleLock) {
+                    val size = latestSize!!
+                    val pidArr = IntArray(1)
+                    val fd = JNI.createSubprocess(
+                        bin, appContext.filesDir.absolutePath,
+                        arrayOf("mosh-client", host.host, connect.port.toString()),
+                        env, pidArr, size.rows, size.columns, size.cellWidthPixels, size.cellHeightPixels,
+                    )
+                    ptyFd = fd
+                    pid = pidArr[0]
+                    childPid = pid
+                    descriptor = ParcelFileDescriptor.adoptFd(fd)
+                    pfd = descriptor
+                    stream = FileOutputStream(descriptor.fileDescriptor)
+                    out = stream
+                    accepted = !closed
+                    if (accepted && pid > 0) onEstablished?.invoke()
+                }
 
                 // waitpid 是子进程退出状态的唯一真相来源，也是唯一负责结束 TerminalSession 的路径。
                 // PTY 读端在 Android/Linux 上会以 EIO 表示 slave 已关闭，不能再据此判定连接失败。
-                val childPid = pid
                 Thread({
                     val code = try {
                         JNI.waitFor(childPid)
@@ -121,9 +149,15 @@ class MoshTransport(
                     }
                     childExited = true
                     finish(session, code)
-                    runCatching { pfd?.close() }
-                    ptyFd = -1
+                    runCatching { descriptor.close() }
+                    synchronized(lifecycleLock) { ptyFd = -1 }
                 }, "moke-mosh-waiter").start()
+                if (!accepted) {
+                    // close() may have run while SSH was returning. A late
+                    // child still needs to notify the remote server and exit.
+                    stopChild(childPid, stream, descriptor)
+                    return@Thread
+                }
 
                 // 连接成功后自动执行命令：mosh 握手需片刻，延迟发送再触发回车。
                 // 与 SSH 侧一致：tmux 覆盖时不注入，主机自配启动命令时仍注入。
@@ -132,6 +166,7 @@ class MoshTransport(
                     Thread({
                         runCatching {
                             Thread.sleep(1500)
+                            if (closed) return@Thread
                             // 换行用 CR（真实回车），与 SSH/附加键/文本段一致；多行逐行执行。
                             val payload = host.loginCommand.replace("\r\n", "\n").replace("\n", "\r")
                                 .let { if (it.endsWith("\r")) it else it + "\r" }
@@ -190,14 +225,30 @@ class MoshTransport(
     }
 
     /** 引导只跑一次，用完即弃的短连接（此时控制连接还没有存在的理由）。 */
-    private fun sshBootstrap(): String {
-        return SshConnector(appContext).use(host, jumpHost) { client ->
-            client.startSession().use { s ->
+    private fun sshBootstrap(onNotice: (String) -> Unit): String {
+        val connection = SshConnector(appContext, onNotice).connect(host, jumpHost)
+        val accepted = synchronized(lifecycleLock) {
+            if (closed) false else {
+                bootstrapConnection = connection
+                true
+            }
+        }
+        if (!accepted) {
+            connection.close()
+            throw IllegalStateException("transport closed")
+        }
+        try {
+            return connection.client.startSession().use { s ->
                 val cmd = s.exec(MoshBootstrap.serverCommand(startupCommand = effectiveStartup))
                 val stdout = IOUtils.readFully(cmd.inputStream).toString()
                 cmd.join()
                 stdout
             }
+        } finally {
+            synchronized(lifecycleLock) {
+                if (bootstrapConnection === connection) bootstrapConnection = null
+            }
+            connection.close()
         }
     }
 
@@ -290,6 +341,7 @@ class MoshTransport(
 
     /** 空闲回收：拿不到锁说明正在用，改期再看，绝不打断进行中的命令。 */
     private fun scheduleReap() {
+        if (closed) return
         val exec = reaper ?: Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "moke-mosh-ctl-reaper").apply { isDaemon = true }
         }.also { reaper = it }
@@ -311,51 +363,68 @@ class MoshTransport(
 
     override fun write(data: ByteArray, offset: Int, count: Int) {
         if (closed) return
-        val copy = data.copyOfRange(offset, offset + count)
-        writeExec.execute {
-            try { out?.write(copy); out?.flush() } catch (_: Exception) {}
-        }
+        inputWrites.write(data.copyOfRange(offset, offset + count))
     }
 
+    override fun writeScroll(data: ByteArray, offset: Int, count: Int) {
+        if (!closed) inputWrites.writeScroll(data.copyOfRange(offset, offset + count))
+    }
+
+    override fun cancelPendingScroll() = inputWrites.cancelPendingScroll()
+
     override fun updateSize(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
-        if (ptyFd >= 0 && !closed) {
-            runCatching { JNI.setPtyWindowSize(ptyFd, rows, columns, cellWidthPixels, cellHeightPixels) }
+        synchronized(lifecycleLock) {
+            latestSize = TerminalSize(columns, rows, cellWidthPixels, cellHeightPixels)
+            if (ptyFd >= 0 && !closed) {
+                runCatching { JNI.setPtyWindowSize(ptyFd, rows, columns, cellWidthPixels, cellHeightPixels) }
+            }
         }
     }
 
     override fun close() {
-        val child = pid
-        val stream = out
-        closed = true
+        val child: Int
+        val stream: FileOutputStream?
+        val descriptor: ParcelFileDescriptor?
+        val bootstrap: SshConnector.Connected?
+        synchronized(lifecycleLock) {
+            if (closed) return
+            closed = true
+            child = pid
+            stream = out
+            descriptor = pfd
+            bootstrap = bootstrapConnection
+            bootstrapConnection = null
+        }
         // 关会话要连远端一起收掉：直接 SIGKILL 只杀本地 mosh-client，远端 mosh-server 按漫游语义
         // 会把"客户端不见了"当成网络断了继续等下一个客户端——实测每关一个会话就在服务器上留下一个
         // mosh-server（~4.5MB + 占住一个 UDP 端口），tmux 也一直显示 (attached)，直到主机重启。
         // 正解是让 mosh-client 走它自己的退出协议（Ctrl-^ 后 '.'，MOSH_ESCAPE_KEY 未改即默认 0x1E），
         // 它会通知 server 结束。整段跑在 writeExec（后台单线程）上：close 来自 UI，不能阻塞。
         writeExec.execute {
-            val quitSent = child > 0 && !childExited && stream != null &&
-                runCatching { stream.write(MOSH_QUIT_SEQUENCE); stream.flush(); true }.getOrDefault(false)
-            if (quitSent) {
-                // 等它把 shutdown 发出去并退出；一个 RTT 量级的事，超时就照旧 SIGKILL（不回退风险）。
-                val deadline = System.currentTimeMillis() + QUIT_GRACE_MS
-                while (!childExited && System.currentTimeMillis() < deadline) {
-                    runCatching { Thread.sleep(25) }
-                }
-            }
-            runCatching { pfd?.close() }
-            if (child > 0 && !childExited) {
-                runCatching { android.system.Os.kill(child, android.system.OsConstants.SIGKILL) }
-            }
+            stopChild(child, stream, descriptor)
         }
         writeExec.shutdown()
         // 控制连接与回收线程独立于 PTY，必须一并收掉，否则会话关掉了 TCP 还挂着。
         runCatching { reaper?.shutdownNow() }
         reaper = null
-        if (controlLock.tryLock()) {
-            try { closeControl() } finally { controlLock.unlock() }
-        } else {
-            // 正在跑一条命令：由 withControlClient 的 closed 判定收尾。
-            Thread({ controlLock.withLock { closeControl() } }, "moke-mosh-ctl-close").start()
+        Thread({
+            bootstrap?.close()
+            controlLock.withLock { closeControl() }
+        }, "moke-mosh-ctl-close").start()
+    }
+
+    private fun stopChild(child: Int, stream: FileOutputStream?, descriptor: ParcelFileDescriptor?) {
+        val quitSent = child > 0 && !childExited && stream != null &&
+            runCatching { stream.write(MOSH_QUIT_SEQUENCE); stream.flush(); true }.getOrDefault(false)
+        if (quitSent) {
+            val deadline = System.currentTimeMillis() + QUIT_GRACE_MS
+            while (!childExited && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(25) }
+            }
+        }
+        runCatching { descriptor?.close() }
+        if (child > 0 && !childExited) {
+            runCatching { android.system.Os.kill(child, android.system.OsConstants.SIGKILL) }
         }
     }
 

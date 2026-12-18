@@ -49,8 +49,11 @@ data class Host(
     val tmuxSessionName: String = "",
     /** Last zmx session selected on this host. */
     val zmxSessionName: String = "",
-    /** 连接后自动转发的远端端口（用户原文，如 "5173, 8080"；解析见 `PortForwards.parsePorts`）。 */
+    /** e.g. 5173, 8080:18080 (remote:local). A bare port allows automatic local allocation. */
     val forwardPorts: String = "",
+    val discoverPorts: Boolean = true,
+    val confirmPorts: Boolean = false,
+    val ignoredPorts: String = "",
 ) {
     /**
      * 展示名：连接名优先，否则 `user@host`。
@@ -76,6 +79,17 @@ data class Host(
 
     /** 协议短名（连接列表徽标用）。 */
     val protocol: String get() = if (useMosh) "mosh" else "SSH"
+
+    /** The endpoint may change without changing the saved ID. Never share listeners across routes. */
+    fun sameForwardTarget(other: Host): Boolean = id == other.id && username == other.username &&
+        host == other.host && port == other.port && jumpHostId == other.jumpHostId
+
+    /** A saved entry can keep its ID while its SSH endpoint or credentials change. */
+    fun hasSameConnectionAs(other: Host): Boolean =
+        copy(label = "", group = "", lastConnectedAt = 0L, tmuxSessionName = "", zmxSessionName = "",
+            forwardPorts = "", ignoredPorts = "", discoverPorts = false, confirmPorts = false) ==
+            other.copy(label = "", group = "", lastConnectedAt = 0L, tmuxSessionName = "", zmxSessionName = "",
+            forwardPorts = "", ignoredPorts = "", discoverPorts = false, confirmPorts = false)
 
     /** 可复制到剪贴板的连接命令。 */
     val connectCommand: String get() = if (useMosh) {
@@ -104,6 +118,9 @@ data class Host(
         put("tmuxSessionName", tmuxSessionName)
         put("zmxSessionName", zmxSessionName)
         put("forwardPorts", forwardPorts)
+        put("discoverPorts", discoverPorts)
+        put("confirmPorts", confirmPorts)
+        put("ignoredPorts", ignoredPorts)
     }
 
     companion object {
@@ -130,6 +147,9 @@ data class Host(
             tmuxSessionName = o.optString("tmuxSessionName", ""),
             zmxSessionName = o.optString("zmxSessionName", ""),
             forwardPorts = o.optString("forwardPorts", ""),
+            discoverPorts = o.optBoolean("discoverPorts", true),
+            confirmPorts = o.optBoolean("confirmPorts", false),
+            ignoredPorts = o.optString("ignoredPorts", ""),
         )
     }
 }

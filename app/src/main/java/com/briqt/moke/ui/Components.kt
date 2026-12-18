@@ -24,6 +24,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +39,7 @@ import com.briqt.moke.R
 import com.briqt.moke.data.KeyboardMode
 import com.briqt.moke.data.ScrollMode
 import com.briqt.moke.terminal.FontSpec
+import com.briqt.moke.terminal.TermSession
 import com.briqt.moke.ui.theme.MokeDimens
 import com.briqt.moke.ui.theme.MokeShapes
 
@@ -240,6 +243,39 @@ fun ConfirmDialog(
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+    )
+}
+
+/** The list and terminal must describe the same effect, even if the connection drops mid-dialog. */
+internal enum class SessionExit(val label: Int, val message: Int, val destructive: Boolean) {
+    DISCONNECT(R.string.zmx_disconnect_action, R.string.close_zmx_connection_confirm, false),
+    DETACH(R.string.zmx_disconnect_action, R.string.close_tmux_connection_confirm, false),
+    CLOSE(R.string.close_connection, R.string.close_connection_confirm, true),
+    REMOVE(R.string.session_remove, R.string.session_remove_confirm, true),
+}
+
+internal fun sessionExit(alive: Boolean, zmxName: String?, zmxRunning: Boolean?, tmuxName: String?) = when {
+    !alive -> SessionExit.REMOVE
+    zmxName != null && zmxRunning != false -> SessionExit.DISCONNECT
+    tmuxName != null -> SessionExit.DETACH
+    else -> SessionExit.CLOSE
+}
+
+@Composable
+internal fun SessionExitDialog(ts: TermSession, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val name by ts.displayTitle.collectAsState()
+    val alive by ts.alive.collectAsState()
+    val zmxName by ts.remoteZmxName.collectAsState()
+    val zmxRunning by ts.remoteZmxRunning.collectAsState()
+    val tmuxName by ts.remoteTmuxName.collectAsState()
+    val action = sessionExit(alive, zmxName, zmxRunning, tmuxName)
+    ConfirmDialog(
+        title = stringResource(action.label),
+        message = stringResource(action.message, name),
+        confirmLabel = stringResource(if (action == SessionExit.CLOSE) R.string.action_close else action.label),
+        destructive = action.destructive,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
     )
 }
 

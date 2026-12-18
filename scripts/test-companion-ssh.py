@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -24,6 +25,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--adb", required=True)
 parser.add_argument("--adb-port", default="5038")
 parser.add_argument("--host", default="10.0.2.2", help="Emulator address of this host")
+parser.add_argument("--serial", help="ADB serial when multiple devices are connected")
+parser.add_argument("--reverse", action="store_true", help="Use adb reverse to reach the isolated SSH fixture")
+parser.add_argument("--offline", action="store_true", help="Provide an existing zmx binary after the initial checks")
 parser.add_argument("--all", action="store_true", help="Include terminal/IME/panel regressions")
 parser.add_argument("--output", required=True)
 args = parser.parse_args()
@@ -37,7 +41,8 @@ workers = []
 channels = []  # Paramiko keeps weak channel references; retain accepted channels until cleanup.
 
 with tempfile.TemporaryDirectory(prefix="resume-ssh-install-") as home:
-    env = dict(os.environ, HOME=home, PATH="/usr/bin:/bin", SHELL="/bin/sh")
+    env = dict(os.environ, HOME=home, PATH="/usr/bin:/bin", SHELL="/bin/sh",
+               PYTHONHOME="/bad/python/home", PYTHONPATH="/unrelated/packages")
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
@@ -47,9 +52,19 @@ with tempfile.TemporaryDirectory(prefix="resume-ssh-install-") as home:
     def execute(channel, command):
         lost_reply = command.startswith("RESUME_TEST_DROP_REPLY=1;")
         try:
+            if command == "RESUME_TEST_OFFLINE_ZMX":
+                if not args.offline:
+                    raise AssertionError("Unexpected offline request")
+                existing = shutil.which("zmx") or Path.home() / ".local/share/resume-terminal/bin/zmx"
+                target = Path(home) / ".local/bin/zmx"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(existing, target)
+                command = "printf 'ready'"
             result = subprocess.run(["/bin/sh", "-c", command], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=115)
             if not lost_reply and not channel.closed:
+                if command != "printf '__FIXTURE_READY__'":
+                    channel.sendall(b"Welcome to the isolated test host.\r\n")
                 channel.sendall(result.stdout)
                 channel.sendall_stderr(result.stderr)
                 channel.send_exit_status(result.returncode)
@@ -119,12 +134,20 @@ with tempfile.TemporaryDirectory(prefix="resume-ssh-install-") as home:
     if args.all:
         classes += ["com.briqt.moke.CommandEditingTest", "com.briqt.moke.DraftInputConnectionTest",
                        "com.briqt.moke.ZmxSetupTest"]
-    command = [args.adb, "-P", args.adb_port, "shell", "am", "instrument", "-w", "-r",
+    adb = [args.adb, "-P", args.adb_port]
+    if args.serial:
+        adb += ["-s", args.serial]
+    command = adb + ["shell", "am", "instrument", "-w", "-r",
                "-e", "class", ",".join(classes), "-e", "companion_fixture_host", args.host,
+               "-e", "companion_fixture_offline", str(int(args.offline)),
                "-e", "companion_fixture_port", str(port), "-e", "companion_fixture_password", password,
                "-e", "companion_fixture_fingerprint", fingerprint,
                "dev.lbh.remotework.debug.test/androidx.test.runner.AndroidJUnitRunner"]
+    reversed_port = None
     try:
+        if args.reverse:
+            subprocess.run(adb + ["reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}"], check=True)
+            reversed_port = port
         with Path(args.output).open("w") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, text=True, timeout=420)
         output = Path(args.output).read_text()
@@ -136,6 +159,8 @@ with tempfile.TemporaryDirectory(prefix="resume-ssh-install-") as home:
                           "isolated_home": True, "saved_credentials_untouched": True,
                           "all_regressions": args.all}, indent=2))
     finally:
+        if reversed_port is not None:
+            subprocess.run(adb + ["reverse", "--remove", f"tcp:{reversed_port}"], check=False)
         stop.set()
         listener.close()
         for transport in transports:
