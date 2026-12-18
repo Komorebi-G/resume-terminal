@@ -1,0 +1,8 @@
+# WSL executes these files directly, even from a checkout on a Windows drive.
+gradlew text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+app/src/main/assets/companion/remote-work text eol=lf
+
+# Terminal fixtures carry real CR/LF and escape sequences. Preserve every byte.
+*.vt binary

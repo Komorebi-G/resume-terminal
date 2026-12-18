@@ -1,5 +1,6 @@
 .*
 !.gitignore
+!.gitattributes
 !.github
 
 # 构建产物
@@ -20,6 +21,10 @@ app/src/maple/res/font/maple_mono.ttf
 # 密钥/签名
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pass
+*.pem
 
 # 内部：AI/协作开发指引（不公开）
 /CLAUDE.md
