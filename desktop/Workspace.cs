@@ -14,7 +14,7 @@ namespace ResumeTerminal
     public partial class DesktopController
     {
         const double DefaultSidebarWidth = 278;
-        bool revealActive, loadingList, connectingHost;
+        bool revealActive, loadingList, connectingHost, waitingForHost;
         string welcomeNote, hostDevice, previousName;
 
         void Show(string name, bool value)
@@ -61,7 +61,7 @@ namespace ResumeTerminal
             Click("SidebarButton", (s, e) => ToggleSidebar());
             Click("ClearSearch", (s, e) => { search.Clear(); search.Focus(); });
             Click("WelcomeSearch", (s, e) => FocusSearch());
-            Click("WelcomeHost", (s, e) => HostDialog(Ready ? null : SelectedHost));
+            Click("WelcomeHost", (s, e) => HostDialog(Ready || waitingForHost ? null : SelectedHost));
             Click("WelcomeNew", (s, e) => NewDialog());
             Click("QuickNew", (s, e) => NewDialog());
             Click("ZoomIn", (s, e) => SetFontSize(FontSize + 1));
@@ -194,9 +194,9 @@ namespace ResumeTerminal
             bool loaded = Ready && !loadingList;
             bool ended = loaded && active == null && ActiveName != null && Connection != null && !switching;
             bool resume = loaded && active != null && !connected;
-            bool failed = !Ready && !connectingHost;
+            bool failed = !Ready && !connectingHost && !waitingForHost;
             bool ready = Ready && !switching;
-            string host = SelectedHost.DisplayName;
+            string host = waitingForHost ? "添加 SSH 主机" : SelectedHost.DisplayName;
             Window.Title = (connected ? ActiveName + "  ·  " : "") + host + "  —  续端";
             bool canReturn = connected && Sessions.Any(item => item.Name == previousName);
             Show("PreviousButton", canReturn);
@@ -209,7 +209,7 @@ namespace ResumeTerminal
             Show("ConnectedActions", connected);
             Show("ZoomControls", connected);
             Enable("RefreshButton", Ready);
-            Show("NewButton", !Plain);
+            Show("NewButton", !Plain && !waitingForHost);
             Enable("NewButton", ready && !Plain);
             Control<Button>("DetachButton").ToolTip = Plain ? "断开普通 SSH · 临时终端将结束" : "断开连接并释放端口，保留任务 · Ctrl+Shift+D";
             Control<Button>("PasteButton").ToolTip = Plain ? "粘贴文字 · Ctrl+V" : "粘贴文字、截图或文件 · Ctrl+V";
@@ -223,11 +223,11 @@ namespace ResumeTerminal
             Enable("AddHostButton", !switching);
             Enable("EditHostButton", !switching);
             hostPicker.IsEnabled = !switching;
-            Text("HostLabel", failed ? "主机已断开" : !Ready ? "正在连接" : (SelectedHost.Local ? "WSL" : "SSH") + "  ·  " + hostDevice);
+            Text("HostLabel", waitingForHost ? "等待连接" : failed ? "主机已断开" : !Ready ? "正在连接" : (SelectedHost.Local ? "WSL" : "SSH") + "  ·  " + hostDevice);
             Control<Ellipse>("HostDot").Fill = (Brush)Window.Resources[failed ? "Danger" : Ready ? "Accent" : "Muted"];
             Text("CurrentName", connected ? ActiveName : host);
             Text("CurrentSubtitle", connected ? active == null ? "正在恢复终端…" : active.Summary :
-                failed ? SelectedHost.Endpoint : !Ready ? "正在连接主机…" : ended ? "终端已结束" :
+                waitingForHost ? "使用主机地址和账户登录" : failed ? SelectedHost.Endpoint : !Ready ? "正在连接主机…" : ended ? "终端已结束" :
                 resume ? "上次使用  ·  " + ActiveName : loadingList ? "正在读取终端…" : SelectedHost.Endpoint);
             if (connected) return;
             Show("ReconnectButton", failed || resume);
@@ -236,9 +236,9 @@ namespace ResumeTerminal
             if (Plain && loaded) Control<Button>("ReconnectButton").Content = "重新打开普通 SSH";
             Show("WelcomeNew", loaded && !Plain);
             Show("WelcomeSearch", !Plain && loaded && Sessions.Count > 0);
-            Show("WelcomeHost", failed || (loaded && !resume));
+            Show("WelcomeHost", waitingForHost || failed || (loaded && !resume));
             Text("WelcomeHostLabel", failed ? "编辑主机设置" : "添加 SSH 主机");
-            Text("WelcomeHeading", failed ? "无法连接主机" : !loaded ? "正在连接…" :
+            Text("WelcomeHeading", waitingForHost ? "连接第一台主机" : failed ? "无法连接主机" : !loaded ? "正在连接…" :
                 Plain ? "普通 SSH" : ended ? "终端已结束" : resume ? "继续上次的工作" : Sessions.Count == 0 ? "新建第一个终端" : "选择一个终端");
             Text("WelcomeMessage", !String.IsNullOrEmpty(welcomeNote) ? welcomeNote :
                 !loaded ? "正在读取 " + host + " 的终端列表。" :

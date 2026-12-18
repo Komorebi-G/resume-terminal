@@ -733,6 +733,45 @@ namespace ResumeTerminal
                 "native minimize/maximize/close hit targets are missing: " + String.Join(",", hits));
         }
 
+        static int FirstRunChecks(string[] args)
+        {
+            var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            var controller = new DesktopController(args[1], args[2]);
+            var window = controller.Window;
+            window.ShowActivated = false;
+            window.SourceInitialized += (s, e) => { window.Left = -5000; window.Top = 100; };
+            int result = 1, opened = 0;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            timer.Tick += (s, e) => {
+                var dialog = application.Windows.Cast<Window>().FirstOrDefault(item => item.Owner == window);
+                if (dialog == null || !dialog.IsVisible) return;
+                opened++;
+                try {
+                    Assert(FindNamed<TextBox>(dialog, "Address").IsVisible, "expected host address");
+                    Assert(FindNamed<TextBox>(dialog, "Port").Text == "22", "expected default SSH port");
+                    if (opened == 1) Screenshot(dialog, Path.Combine(args[3], "first-add.png"));
+                } finally { dialog.Close(); }
+            };
+            window.Loaded += async (s, e) => {
+                try {
+                    timer.Start();
+                    await Wait(() => opened == 1, "SSH-only installation opens host form");
+                    await Task.Delay(400);
+                    Screenshot(window, Path.Combine(args[3], "first-start.png"));
+                    Assert(!controller.Ready && ((TextBlock)window.FindName("WelcomeHeading")).Text == "连接第一台主机",
+                        "cancelling setup should leave an actionable welcome page");
+                    Click(window, "WelcomeHost");
+                    Assert(opened == 2 && controller.Hosts.Count == 1, "cancel changed host data");
+                    Assert(GetForegroundWindow() != new WindowInteropHelper(window).Handle, "unexpected focus");
+                    Console.WriteLine("PASS: SSH-only first run, no local backend, cancelled setup and reopen.");
+                    result = 0;
+                } catch (Exception error) { Console.WriteLine(error); }
+                finally { timer.Stop(); window.Close(); application.Shutdown(); }
+            };
+            application.Run(window);
+            return result;
+        }
+
         static int WindowChecks(string[] args)
         {
             var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -1122,6 +1161,7 @@ namespace ResumeTerminal
             if (args.Length > 0 && args[0] == "--hosts-only") return HostChecks(args);
             if (args.Length > 0 && args[0] == "--forwards-only") return ForwardChecks(args);
             if (args.Length > 0 && args[0] == "--window-only") return WindowChecks(args);
+            if (args.Length > 0 && args[0] == "--first-run-only") return FirstRunChecks(args);
             var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             DesktopController controller = null;
             int exitCode = 1;

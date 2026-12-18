@@ -68,6 +68,7 @@ namespace ResumeTerminal
     public class Settings
     {
         public string Distro { get; set; }
+        public bool SshSetup { get; set; }
         public string User { get; set; }
         public string Bridge { get; set; }
         public string Companion { get; set; }
@@ -579,7 +580,15 @@ namespace ResumeTerminal
                 Native.DarkTitle(new WindowInteropHelper(Window).Handle);
             };
             Window.PreviewKeyDown += (s, e) => { if (Shortcut(e.Key, Keyboard.Modifiers)) e.Handled = true; };
-            Window.Loaded += (s, e) => { Theme(); StartBridge(); };
+            Window.Loaded += (s, e) => {
+                Theme();
+                if (settings.SshSetup && SelectedHost.Local && settings.Hosts.All(h => h.Local)) {
+                    waitingForHost = true;
+                    Welcome("准备好主机地址、用户名和密码或私钥。连接前请核对主机指纹。");
+                    Text("StatusLabel", "等待添加 SSH 主机");
+                    Window.Dispatcher.BeginInvoke(new Action(() => { if (!closing) HostDialog(null); }));
+                } else StartBridge();
+            };
             Terminal.SizeChanged += (s, e) => Resize();
             Terminal.Loaded += (s, e) => HookTerminalMouse();
             // The WPF scrollbar has a separate wheel route from the native HWND.
@@ -672,6 +681,7 @@ namespace ResumeTerminal
 
         void StartBridge()
         {
+            waitingForHost = false;
             Plain = Ready = false; fetching = switching = false;
             HostLink old;
             if (hostLinks.TryGetValue(SelectedHost.Id, out old)) {
@@ -1192,6 +1202,9 @@ namespace ResumeTerminal
                 host.Address.Any(c => Char.IsWhiteSpace(c) || Char.IsControl(c)) ||
                 String.IsNullOrWhiteSpace(host.Username) || host.Username.Any(c => Char.IsControl(c)) ||
                 host.Port < 1 || host.Port > 65535)) throw new ArgumentException("请填写有效的主机地址、端口和用户名。");
+            if (!host.Local) {
+                host.Address = host.Address.Replace('。', '.').Replace('．', '.').Replace('｡', '.').Replace('：', ':');
+            }
             int index = settings.Hosts.FindIndex(item => item.Id == host.Id);
             var previous = index >= 0 ? settings.Hosts[index] : null;
             if (previous != null && host.PinnedSessions == null) host.PinnedSessions = previous.PinnedSessions;
@@ -1199,6 +1212,7 @@ namespace ResumeTerminal
                 (host.PlainSsh == previous.PlainSsh && host.Username == previous.Username && host.Address == previous.Address && host.Port == previous.Port &&
                  (host.PrivateKey ?? "") == (previous.PrivateKey ?? "") && host.Credential() == previous.Credential()));
             if (!keep && !CanLeavePlain()) throw new InvalidOperationException("已保留当前 SSH 会话，未更改主机。");
+            if (!host.Local) settings.SshSetup = false;
             if (index < 0) settings.Hosts.Add(host); else settings.Hosts[index] = host;
             if (keep) {
                 // Editing labels and forwarding rules must not detach the PTY.

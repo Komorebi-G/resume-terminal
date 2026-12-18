@@ -379,7 +379,9 @@ namespace ResumeTerminal
                 } catch (Exception detail) { error.Text = detail.Message; }
             };
             dialog.Loaded += (s, e) => {
-                if (showPorts) { fields.ScrollToEnd(); fixedPorts.Focus(); } else label.Focus();
+                if (showPorts) { fields.ScrollToEnd(); fixedPorts.Focus(); }
+                else if (adding) address.Focus();
+                else label.Focus();
             };
             dialog.ShowDialog(); FocusTerminal();
         }

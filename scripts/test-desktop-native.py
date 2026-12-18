@@ -18,6 +18,7 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True)
+parser.add_argument("--first-run-only", action="store_true", help="检查仅连接远端时的首次启动和取消流程")
 parser.add_argument("--window-only", action="store_true", help="检查真实 Windows 窗口的屏幕适配、标题栏和最小化/最大化")
 parser.add_argument("--zoom-only", action="store_true", help="检查原生终端 Ctrl＋滚轮字号、真实 PTY 尺寸及鼠标协议")
 args = parser.parse_args()
@@ -91,13 +92,13 @@ while True:
     settings = Path(subprocess.check_output(["wslpath", "-u", str(PureWindowsPath(build_output) / "test-settings.json")], text=True).strip())
     settings.write_text(json.dumps(dict(Distro=distro, Bridge=str(repo / "desktop/bridge.py"),
                           Companion=str(repo / "app/src/main/assets/companion/remote-work"),
-                          Font="Cascadia Mono", FontSize=12)))
+                          Font="Cascadia Mono", FontSize=12, SshSetup=args.first_run_only)))
     env = dict(os.environ, HOME=directory, ZMX_DIR=str(home / ".local/state/resume-terminal/zmx"))
     env.pop("ZMX_SESSION", None)
     env.pop("ZMX_SESSION_PREFIX", None)
-    if args.window_only:
+    if args.window_only or args.first_run_only:
         executable = subprocess.check_output(["wslpath", "-u", str(PureWindowsPath(build_output) / "VerifyDesktop.exe")], text=True).strip()
-        result = subprocess.run([executable, "--window-only", windows(settings), directory, windows(output)],
+        result = subprocess.run([executable, "--first-run-only" if args.first_run_only else "--window-only", windows(settings), directory, windows(output)],
                                 capture_output=True, text=True, timeout=40)
         (output / "window-check.txt").write_text(result.stdout + result.stderr)
         print(result.stdout, end="")

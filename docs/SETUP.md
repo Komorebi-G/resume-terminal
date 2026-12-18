@@ -1,6 +1,41 @@
 # 安装与使用
 
-电脑和手机当前版本均为 **0.4.0**。Android 安装序号 40，沿用个人版包名。同一签名可覆盖升级并保留主机、设置和凭据。升级后重新进入持久终端即可继续任务。普通 SSH 的临时 shell 可能随断线退出。
+## 第一次使用
+
+从 [GitHub 正式版](https://github.com/Komorebi-G/resume-terminal/releases/latest) 下载与你的设备对应的文件。当前版本为 **0.4.0**，Android 安装序号为 41。下载页的 Source code 压缩包供开发者使用。
+
+### Windows
+
+1. 在 Windows x64 上下载 [续端 PC 安装程序](https://github.com/Komorebi-G/resume-terminal/releases/latest/download/ResumeTerminal-Windows-x64-Setup.exe)。需要正常运行的 WSL 发行版，推荐 WSL 2 + Ubuntu。
+2. 如果还没有 WSL，用管理员 PowerShell 运行 `wsl --install -d Ubuntu`，按系统提示重启。从开始菜单打开 Ubuntu，按提示创建 Linux 用户。已有正常可用的发行版可直接跳过此步。
+3. 双击安装程序，选择自己的 WSL 发行版。只连接远端时，可取消勾选“同时启用本机 WSL 持久终端”。两种模式都会在 WSL 中运行连接服务。安装器会检查 Python 3.8+ 和 OpenSSH 客户端。
+4. 点击“安装”，完成后点“打开续端”，以后可从桌面或开始菜单打开“续端 PC”。只用本机时直接新建终端。连接其他主机时点左上角的 ＋，只连接远端的首次启动会直接打开主机表单。
+
+如果提示缺少工具，在所选的 Ubuntu 窗口中运行 `sudo apt update && sudo apt install python3 openssh-client`。需要本机持久终端但缺下载工具时，可在 Ubuntu 中补装 `curl`、`ca-certificates`、`tar`、`gzip` 和 `coreutils`。WSL 需要启用 Windows 互操作并在 `/mnt/c` 挂载系统盘。
+
+Windows 安装程序未签名，可能提示未知发布者。请核对下载来源。在下载目录打开 PowerShell，运行以下命令，将结果与该版本的 [SHA256SUMS.txt](https://github.com/Komorebi-G/resume-terminal/releases/latest/download/SHA256SUMS.txt) 比对。若不一致，请不要运行。
+
+```powershell
+Get-FileHash .\ResumeTerminal-Windows-x64-Setup.exe -Algorithm SHA256
+```
+
+### Android
+
+1. 在 Android 7.0 及以上的 ARM64 设备下载 [安卓安装包](https://github.com/Komorebi-G/resume-terminal/releases/latest/download/ResumeTerminal-Android.apk)。在文件管理器中打开 APK，按系统提示安装。
+2. 打开“续端”，点“添加主机”。还不清楚需要哪些信息时，可先点“第一次使用 SSH？”。
+3. 首次连接时，系统可能请求通知权限，用于显示后台连接状态。请单独核对 SSH 主机指纹。
+
+正式版使用 `dev.lbh.remotework` 和独立的发布签名。早期个人版使用 `dev.lbh.remotework.debug`。两者可以共存，连接信息分开保存。要保留原有主机和设置，请用原包名、原签名的版本覆盖升级，保留个人版直到确认新配置可用。
+
+### 第一次登录远端
+
+1. 确认目标主机已开启 SSH，当前设备可以访问它。填入主机 IP 或域名、SSH 端口（通常为 `22`）、远端账户名及密码或已授权的私钥。登录 WSL 使用 Linux 账户。详见[填写自己的连接参数](#填写自己的连接参数)。
+2. 按提示在可信终端查看对应类型的主机指纹，或请管理员核对。指纹不一致时先取消连接并确认原因。
+3. 普通 SSH 可立即使用命令行和手动转发。电脑勾选“只使用普通 SSH”可跳过持久终端检查。手机把“会话持久化”选为“无”并关闭服务发现，可避免后台探测。
+4. 需要断线后保留任务时，查看环境检查并确认安装配套，再新建持久终端。远端缺 Python、家目录不可写或已有同名命令时，按提示处理并刷新，也可以先用普通 SSH。普通 SSH 里已经启动的命令不会自动迁入新终端。
+5. 访问远端网页时，电脑按 `Ctrl+Shift+P`，手机点终端顶部的双向箭头。将远端 `8080` 转发到本机 `18080` 后，在当前设备打开 `http://127.0.0.1:18080/`。只要 SSH 服务器允许 TCP 转发，手动映射就能独立于持久终端使用。
+
+升级前先保存临时 SSH 中的工作，关闭电脑端旧窗口后运行新安装包。持久终端中的任务会保留，升级后重新进入即可。
 
 ## 手机端口转发
 
@@ -63,9 +98,9 @@ sh app/src/main/assets/companion/install.sh
 
 WSL、虚拟机和双系统都需要独立确认 SSH 与网络可达。Tailscale 等组网工具是可选的网络方案，需要自行安装配置，不由 App 自动配置。使用桥接、NAT 或端口转发时，应按实际网络填写地址。
 
-## 装 APK
+## 从源码构建个人 APK
 
-日常使用运行 `./gradlew :app:assembleStandardOptimized`，产物为 `app/build/outputs/apk/standard/optimized/app-standard-optimized.apk`。将它传到手机，在文件管理器中打开并安装“续端”。只在系统提示时为此次安装来源开启安装权限。
+开发时运行 `./gradlew :app:assembleStandardOptimized`，产物为 `app/build/outputs/apk/standard/optimized/app-standard-optimized.apk`。将它传到手机，在文件管理器中打开并安装“续端”。只在系统提示时为此次安装来源开启安装权限。
 
 个人版使用 R8 优化，关闭调试并沿用本机 debug 包的包名与签名。升级会结束当前 App 进程，安装后需要重新连接。使用不同电脑的调试签名时无法直接覆盖安装，请先保留原包和连接配置。
 
@@ -75,11 +110,7 @@ WSL、虚拟机和双系统都需要独立确认 SSH 与网络可达。Tailscale
 
 ### 电脑桌面版（Windows + WSL）
 
-本机需要 Windows x64、可用的 WSL、Python 3 和 OpenSSH 客户端。安装器同时准备本机 WSL 的持久终端。在 WSL 项目目录运行以下命令。
-
-```bash
-python3 desktop/install.py
-```
+首次安装请参阅 [Windows 安装步骤](#windows)。
 
 安装后双击桌面或开始菜单的 **续端 PC**。无需先打开 shell 输入 `remote-work`。当前版本面向 Windows x64，使用本机 WSL 运行连接桥接。左上角可选择本机 WSL 或多台已保存的 Linux / WSL SSH 主机；每台主机沿用该 Linux 用户的 zmx 终端目录和单设备锁，与手机、原来的命令行入口共享同一批终端。
 
@@ -102,7 +133,19 @@ python3 desktop/install.py
 
 Windows 程序安装在 `%LOCALAPPDATA%\ResumeTerminal\Desktop\`，WSL 桥接代码在 `~/.local/share/resume-terminal/desktop/releases/`。窗口大小、主机列表、各主机上次选中的终端和字体记录在 Windows 安装目录的 `settings.json`；密码与私钥口令使用 Windows DPAPI 按当前 Windows 用户加密，私钥文件仅保存路径，SSH 主机指纹记录在桥接用户的 `~/.local/state/resume-terminal/ssh/known_hosts`。旧版配置首次启动会保留为“本机 WSL”连接。启动按所在显示器的显示缩放和可用区域缩小过大的保存尺寸，并居中显示，保证标题栏、窗口按钮和底部界面可见。拖动系统标题栏移动窗口，右上角可最小化、最大化和还原，双击标题栏也可切换最大化。启动只恢复终端选择，进入终端仍由用户操作。可在该文件调整 `Font` / `FontSize` 后重开程序。安装器先构建完整版本，再更新程序并备份被替换的文件；入口程序最后放回，失败会还原。更新时关闭桌面窗口再执行同一个安装命令，或用 `python3 desktop/install.py --restart` 正常关闭旧窗口、保留任务并在后台打开新版。旧窗口为最大化时，后台启动先按还原尺寸显示，首次切到新版时再最大化。旧窗口未正常退出时不会强制结束它。
 
-构建使用 Windows 自带的 .NET Framework 编译器，首次安装从 NuGet 下载固定版本的原生 Windows Terminal 控件并校验 SHA-256；不需要 Android SDK 或 .NET SDK。依赖和许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
+### 电脑端开发
+
+在 WSL 的项目目录运行 `python3 desktop/install.py` 可从源码安装本机版本。加 `--skip-local` 可省略本机持久终端。构建使用 Windows 自带的 .NET Framework 编译器，首次构建从 NuGet 下载固定版本的原生 Windows Terminal 控件并校验 SHA-256，无需安装 Android SDK 或 .NET SDK。发布的安装包已经包含这些控件。依赖和许可见[第三方声明](../THIRD_PARTY_NOTICES.md)。
+
+以下命令生成安装程序，并分别检查本机与仅远端两种模式。自检使用临时目录和隔离的 Linux 家目录，截图和状态保存在各自的新目录里。完整模式需要可用的本机 zmx，缺少时会下载并校验。
+
+```bash
+win_temp=$(powershell.exe -NoProfile -Command '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [IO.Path]::GetTempPath()' | tr -d '\r')
+out=$(mktemp -d "$(wslpath -u "$win_temp")/ResumeCheck.XXXXXXXX")
+python3 desktop/package.py --output "$out/ResumeTerminal-Windows-x64-Setup.exe"
+"$out/ResumeTerminal-Windows-x64-Setup.exe" --verify "$WSL_DISTRO_NAME" "$(wslpath -w "$out/check")"
+"$out/ResumeTerminal-Windows-x64-Setup.exe" --verify-ssh "$WSL_DISTRO_NAME" "$(wslpath -w "$out/check-ssh")"
+```
 
 开发时，`desktop/build.ps1` 编译原生窗口，`desktop/MainWindow.xaml` 定义主界面，`desktop/Workspace.cs` 管理布局、搜索和终端选择，`desktop/Dialogs.cs` 管理对话框，`desktop/bridge.py` 通过私有标准输入/输出管道运行现有主机入口；`desktop/ssh_bridge.py` 通过 WSL 自带 OpenSSH 将相同协议连接到所选设备，认证信息仅经私有管道和临时 Unix socket 传递，不进入命令行参数或日志，无需监听额外网络端口。针对本次功能的检查：
 
@@ -112,6 +155,7 @@ uv run --with paramiko==3.5.1 python scripts/test-desktop-hosts.py --forwards-on
 python3 scripts/test-desktop-native.py --output ~/.local/state/logs/resume-terminal/desktop-check
 python3 scripts/test-desktop-native.py --zoom-only --output ~/.local/state/logs/resume-terminal/zoom-check
 python3 scripts/test-desktop-native.py --window-only --output ~/.local/state/logs/resume-terminal/window-check
+python3 scripts/test-desktop-native.py --first-run-only --output ~/.local/state/logs/resume-terminal/first-run
 python3 scripts/test-desktop-publish.py
 uv run --with paramiko==3.5.1 python scripts/test-desktop-hosts.py --output ~/.local/state/logs/resume-terminal/desktop-hosts
 ```
